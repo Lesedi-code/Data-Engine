@@ -1,28 +1,27 @@
-# Data Engine: A Configuration-Driven ETL Pipeline
+# Data Engine: A Configuration-Driven Local Lakehouse & ETL Pipeline (v0.2)
 
 ## 🚀 Architectural Vision
 
-This engine is built to enforce a **strict separation of infrastructure and configuration**. Instead of hardcoding transformation logic for every new dataset, pipeline behavior is controlled by a central configuration matrix. This keeps execution code lean, fast, and easily scalable across data streams.
+This engine is built to enforce a **strict separation of infrastructure and configuration**. Instead of hardcoding transformation logic for every new dataset, pipeline behavior is controlled by a central declarative matrix (`config/pipeline.yaml`). This keeps execution code lean, fast, and scalable across data streams without cloud lock-in.
 
-At its core, this project was built to solve a high-friction problem in data science and data engineering: **eliminating the 80% data wrangling tax** (dealing with null value distributions, schema inconsistencies, trailing characters, and manual deduplication) so data scientists and analytics practitioners can spend 100% of their focus on the **20% high-value modeling, predictive features, and business insights** that organizations actually value.
+At its core, this project solves a high-friction problem in data science and data engineering: **eliminating the 80% data wrangling tax** (null distributions, duplicate records, malformed CSV rows, schema inconsistencies, and manual deduplication) so data scientists and analytics practitioners can spend 100% of their focus on the **20% high-value modeling, predictive features, and business insights**.
 
 ### Target Audience & Use Case
-- **Data Scientists & Analytics Practitioners:** Professionals who need clean, standardized data instantly without wasting hours on mechanical data hygiene chores.
-- **Data & Analytics Engineers:** Teams managing complex, multi-format data pipelines who require robust Data Quality (DQ) assertion gates and dual-engine persistence.
-- **Enterprise Operations & IT:** Organizations running legacy backend infrastructure (such as Progress OpenEdge systems) that require modern, secure, API-driven data extraction routes without risking database locks or production downtime.
+- **Data Scientists & Analytics Practitioners:** Clean, versioned Gold data (DuckDB OLAP, Delta Lake Parquet, and CSV) ready for ML training or BI tools without mechanical data hygiene chores.
+- **Data & Analytics Engineers:** Multi-format pipelines backed by automated Data Quality (DQ) assertion gates, Dead-Letter Queues (DLQ), ACID snapshots, and dual-engine persistence.
+- **Enterprise Operations & IT:** Organizations running legacy backend systems (such as Progress OpenEdge PASOE REST APIs) that need modern, local-first extraction routes without production database locks.
 
-- **Data Science & Analytics Focus:** Automated diagnostic profiling provides immediate visual shape, missing-value density maps, and frees practitioners from mechanical data chores.
-- **Dual-Engine Persistence & Compute:**
-  - **DuckDB:** High-performance local OLAP analytical compute driving vectorized operations across the Medallion layers.
-  - **PostgreSQL:** Persistent enterprise staging synchronization across all tiers (`bronze`, `silver`, `gold`).
-- **Dual-LLM Strategy (Powered by Ollama):**
-  - **Gemma:** Optimized for precise, deterministic SQL generation, schema introspection, and robust data cleaning (`TRY_CAST` guardrails) during Silver tier transformations.
-  - **DeepSeek-R1:** Leveraged for advanced chain-of-thought reasoning, exploratory data analysis, RAG advisory, and machine learning pipeline recommendations in the interactive terminal knowledge layer.
-- **Medallion Data Architecture:**
-  - **Bronze Layer (Ingestion & Profiling):** Raw multi-format imports (`.csv`, `.json`, `.parquet`, `.xlsx`) or live enterprise REST streams streamed straight into PostgreSQL and DuckDB `bronze_*` staging tables with automated file discovery and size-gated format warnings.
-  - **Silver Layer (Cleaning & Standardization):** Missing value imputation, date parsing, string normalization (`INITCAP`), primary key deduplication, and interactive AI-driven SQL transformation gates powered by local Ollama models.
-  - **Gold Layer (Delivery & Exports):** Automated extraction from Silver into business-ready aggregate tables (`gold_*`), reporting CSV exports (`Data/gold/`), and executive visual analytics.
-- **High-Performance Streaming:** Bypasses slow row-by-row insertions by using optimized SQLAlchemy engines and binary/chunked streaming mechanisms straight into PostgreSQL and DuckDB OLAP targets.
+### Key Capabilities (v0.2)
+- **Zero-Pandas Core Engine (DuckDB C++ + Apache Arrow Zero-Copy):** All ingestion, DQ deduplication, imputation, schema normalization, SQL AI transforms, Delta Lake writes, and Gold CSV exports execute on Arrow memory buffers and DuckDB's vectorized C++ engine.
+- **Medallion Data Architecture (`bronze` ➔ `silver` ➔ `gold`):**
+  - **Bronze Layer (Immutable Raw Landing & Reject Capture):** Multi-format imports (`.csv`, `.json`, `.parquet`, `.xlsx`) and live OpenEdge REST streams persisted to DuckDB + PostgreSQL. CSV parse errors (`store_rejects=True`) are captured in `Data/quarantine/` rather than silently dropped.
+  - **Bronze DQ Gate & Dead-Letter Quarantine:** O(1) Arrow bitmap null profiling, empty-row and duplicate detection (supporting config-driven `primary_key`), declarative YAML `imputation` rules, and auditable quarantine artifacts.
+  - **Silver Layer (Standardization & AI Gate):** Deterministic SQL-safe column normalization and deduplication, plus an interactive local Ollama SQL gate guarded by a multi-statement/immutability Safety Shield and automated compiler self-healing.
+  - **Gold Layer (ACID Delta Lake & Exports):** Materializes analytical tables into DuckDB `gold.*`, PostgreSQL staging, ACID versioned Delta Lake tables (`Data/delta_lake/gold/`) with time-travel inspection, and streaming CSV exports (`Data/gold/`).
+- **Incremental Batch Processing & Lineage (`--batch --all`):** SHA-256 checksum watermarking in `bronze._ingestion_manifest` skips unchanged files automatically while logging every run in `gold._pipeline_runs`.
+- **Dual-LLM Local AI Strategy (via Ollama):**
+  - **Gemma / Llama:** Deterministic SQL transformations with `TRY_CAST` guardrails and compiler-trace self-healing retries at the Silver gate.
+  - **DeepSeek-R1:** Chain-of-thought RAG exploration across all Medallion schemas (`gold`, `silver`, `bronze`) via `src/agent_rag.py`.
 
 ## 🎥 Project Demos & Walkthroughs
 You can view the full video walkthroughs for this data engine project here:
@@ -36,83 +35,78 @@ You can view the full video walkthroughs for this data engine project here:
 
 ```text
   [ Raw Data Sources / OpenEdge Stream ]
-  ├── .csv (Chunked / Batched Stream >500MB Warning)
-  ├── .parquet (Native Arrow Batched Stream)
-  ├── .xlsx / .xls (Local Parsing / >25MB Warning)
-  └── .json (Standard / Normalized >100MB Warning)
+  ├── .csv     (DuckDB C++ read_csv_auto + store_rejects DLQ)
+  ├── .parquet (DuckDB C++ read_parquet)
+  ├── .json    (DuckDB C++ read_json_auto)
+  ├── .xlsx    (openpyxl read-only stream ➔ PyArrow)
+  └── OpenEdge (PASOE REST API ➔ PyArrow)
            │
            ▼
 ┌─────────────────────────────────────────────────────────────────┐
-│              UNIFIED MEDALLION ORCHESTRATOR                     │
-│                   (src/pipeline.py CLI)                         │
+│              MODULAR MEDALLION ORCHESTRATOR                     │
+│        src/pipeline.py (Interactive CLI & --batch/--all)        │
 └────────┬────────────────────────────────────────────────────────┘
-         │
+         │  Apache Arrow Zero-Copy Buffers (Zero Pandas)
          ▼
 ┌─────────────────────────────────────────────────────────────────┐
 │                  DUAL-ENGINE PERSISTENCE LAYER                  │
-│             (PostgreSQL Staging DB + DuckDB OLAP)               │
+│             (DuckDB OLAP + PostgreSQL Staging Sync)             │
 │                                                                 │
 │   ┌────────────────┐     ┌────────────────┐     ┌───────────┐   │
 │   │  BRONZE SCHEMA │ ──► │  SILVER SCHEMA │ ──► │GOLD SCHEMA│   │
-│   │  (Raw Landing) │     │ (Cleaned/Stg)  │     │(Curated)  │   │
+│   │  (+ DLQ/Manifest)    │ (Cleaned/AI)   │     │(Curated)  │   │
 │   └────────────────┘     └───────┬────────┘     └─────┬─────┘   │
 └──────────────────────────────────┼────────────────────┼─────────┘
                                    │                    │
-                                   ▼                    ▼
-                           ┌───────────────┐    ┌───────────────┐
-                           │ Local AI Gate │    │ Gold CSV      │
-                           │(Ollama Models)│    │ Local Exports │
-                           └───────────────┘    └───────────────┘
-                           
-                                                     │
-                                                     ▼
+                                   ▼                    ├──────────────────┐
+                           ┌───────────────┐            ▼                  ▼
+                           │ Local AI Gate │    ┌───────────────┐  ┌───────────────┐
+                           │ (Safety Shield│    │ Delta Lake    │  │ Gold CSV      │
+                           │ + Self-Heal)  │    │ (ACID + Time  │  │ (DuckDB COPY) │
+                           └───────────────┘    │  Travel)      │  └───────────────┘
+                                                └───────────────┘
+                                                        │
+                                                        ▼
                            ┌─────────────────────────────────────┐
                            │ Interactive Agentic RAG Chatbot     │
                            │ (`src/agent_rag.py` via DeepSeek-R1)│
                            └─────────────────────────────────────┘
 ```
 
-### 2. Medallion Execution Pipeline & AI Gate Sequence
+### 2. Modular Package Layout
+
 ```text
-[ Raw File Input / OpenEdge Stream ]
-        │
-        ▼
- ┌───────────────┐
- │ BRONZE LAYER  │ ──► Stream & Persist raw data to PostgreSQL & DuckDB 'bronze' schema
- └───────┬───────┘
-         │
-         ▼
- ┌───────────────┐
- │  BRONZE GATE  │ ──► Automated DQ Assertion Gate (Audits nulls & duplicates)
- └───────┬───────┘
-         │
-         ▼
- ┌───────────────┐
- │ SILVER LAYER  │ ──► Apply cleaning, deduplication, and schema standardization
- └───────┬───────┘
-         │
-         ▼
- ┌───────────────┐
- │  SILVER GATE  │ ──► Model-Selectable AI Transformation Loop:
- └───────┬───────┘     ├── 1. Choose active local LLM (e.g., Gemma, DeepSeek)
-                       ├── 2. Engineer requests transformation (e.g., "Drop column sku")
-                       ├── 3. Selected LLM drafts SQL query via local Ollama
-                       ├── 4. Transaction-safe execution against DuckDB/PostgreSQL
-                       └── 5. Human-in-the-loop interactive review & retry
-         ▼
- ┌───────────────┐
- │  GOLD LAYER   │ ──► Promote clean Silver tables to 'gold' schema & export CSV
- └───────────────┘
-        │
-        ▼
- ┌───────────────┐
- │   RAG AGENT   │ ──► Interactive NL-to-SQL exploration on Gold outputs via DeepSeek-R1
- └───────────────┘
+Data Factory/
+├── config/
+│   └── pipeline.yaml              # Declarative paths, engine flags, AI limits, dataset rules
+├── src/
+│   ├── core/
+│   │   ├── config.py              # YAML loader with path resolution & safe defaults
+│   │   └── database.py            # DuckDB zero-copy + bounded-batch PostgreSQL sync
+│   ├── ingestion/
+│   │   ├── readers.py             # DuckDB C++ & openpyxl readers, identifier sanitizer, rejects
+│   │   └── openedge.py            # Progress OpenEdge PASOE REST connector
+│   ├── quality/
+│   │   └── assertions.py          # Arrow bitmap profiling, SQL DLQ quarantine, YAML imputation
+│   ├── transformations/
+│   │   ├── safety.py              # SQL Safety Shield (comment/multi-stmt/Bronze guard)
+│   │   ├── self_healing.py        # Ollama compiler-trace retry loop
+│   │   └── ai_gate.py             # Interactive LLM SQL transformation gate
+│   ├── storage/
+│   │   └── delta_lake.py          # ACID Delta Lake writer & time-travel explorer
+│   ├── pipeline.py                # Master Orchestrator CLI (--batch, --all, --inspect-delta)
+│   ├── agent_rag.py               # Medallion-aware DuckDB RAG assistant
+│   └── reset.py                   # Safe Silver & Gold reset utility (preserves Bronze)
+└── tests/
+    └── test_engine.py             # Automated unittest verification suite (make test)
 ```
+
+---
+
 # 🛠️ Step-by-Step Installation & Execution Guide
 
 ### Prerequisites
-- **Git** (installed on your machine for cloning)
+- **Git**
 - **Python 3.10+**
 - **Ollama** installed locally with desired models pulled (e.g., `ollama pull gemma4:e4b`).
 - **Docker & Docker Compose** (optional, for containerized PostgreSQL staging infrastructure).
@@ -122,114 +116,99 @@ You can view the full video walkthroughs for this data engine project here:
 If you have `make` installed on your machine, you can run:
 
 ```bash
-make setup   # Installs dependencies & spins up PostgreSQL in Docker
+make setup   # Install dependencies & start PostgreSQL container
 make mock    # Start the Progress OpenEdge mock server
-make run     # Launches the Master Orchestrator Pipeline
+make run     # Launch the Master Orchestrator Pipeline (Interactive)
+make batch   # Run the Master Orchestrator in Headless Batch Mode
+make test    # Run Automated Verification & Regression Suite
 make rag     # Launch the Agentic RAG Knowledge Layer
-make reset   # Reset environment (clear DuckDB & PostgreSQL schemas)
-make clean   # Stop Docker containers and clean local statestate"
+make reset   # Reset Silver & Gold layers (preserves Bronze raw/quarantine data)
+make clean   # Stop Docker containers and clean local database/log state
 ```
-## Get the Project Files
-You can obtain the project files using either of the following methods:
 
-## IN THE TERMINAL RUN THE FOLLOWING COMMANDS:
+Useful CLI flags on `src/pipeline.py`:
+```bash
+python -u src/pipeline.py --batch --dataset dirty_cafe_sales.csv   # Process one dataset headlessly
+python -u src/pipeline.py --batch --all                            # Incrementally process all changed datasets
+python -u src/pipeline.py --batch --all --force                    # Force re-processing ignoring SHA-256 manifest
+python -u src/pipeline.py --inspect-delta                          # Open Delta Lake snapshot time-travel explorer
+python src/reset.py --layer gold                                   # Reset only Gold (or silver / all)
+```
 
-## Step 1: Clone and Set Up Virtual Environment
-Clone via Git(Recommended for developers): git clone https://github.com/Lesedi-code/Data-Engine.git
+### Step-by-Step Terminal Setup (macOS / Linux)
+
+1. **Clone & activate virtual environment:**
+   ```bash
+   git clone https://github.com/Lesedi-code/Data-Engine.git
+   cd "Data-Engine"
+   python3 -m venv venv
+   source venv/bin/activate
+   ```
+2. **Install dependencies:**
+   ```bash
+   pip install -r requirements.txt
+   ```
+3. **Start optional services:**
+   ```bash
+   docker-compose up -d       # Optional PostgreSQL staging
+   ollama serve               # Optional local LLM service
+   ```
+4. **Verify installation & run:**
+   ```bash
+   make test
+   make run
+   ```
+
+> **Note:** PostgreSQL and Ollama are both optional. If PostgreSQL is offline, the engine runs natively on DuckDB (`data_engine.duckdb`). If Ollama is offline, the AI transformation gate is safely skipped.
+
+### For Windows (PowerShell / Command Prompt)
+
+```powershell
+git clone https://github.com/Lesedi-code/Data-Engine.git
 cd "Data-Engine"
 python -m venv venv
-source venv/bin/activate
+# PowerShell: .\venv\Scripts\Activate.ps1
+# CMD:        venv\Scripts\activate.bat
 
-Option B: Download as ZIP (Alternative for non-Git users)
-Go to the GitHub Repository.
-Click the green Code button at the top right.
-Select Download ZIP, extract the folder on your machine, and open your terminal inside that extracted folder (Data-Engine-main).
-
-## Step 2: Install Dependencies
-Install all required Python packages using the provided requirements file: pip install -r requirements.txt
-
-## Step 3: Start Infrastructure Services (Docker Compose)
-Spin up the containerized PostgreSQL staging database environment: docker-compose up -d
-
-## Step 4: Launch Local Ollama Service
-ollama serve
-
-## Step 5: Coonect to the mock/live enterprise server
-python src/mock_openedge_server.py
-
-## Step 6: Run the Master Orchestrator Pipeline
-python -u src/pipeline.py
-
-From here, you can select whether to ingest local structured files (Data/raw/Structured_dataset/) or pull a live enterprise stream from the mock Progress OpenEdge PASOE REST API (src/mock_openedge_server.py).
-
-"Note: PostgreSQL / Docker staging is optional. If not detected, the pipeline automatically falls back to run entirely through the high-performance local DuckDB OLAP engine (data_engine.duckdb)."
-
-## For Windows (Powershell/Command Prompt)
-
-git clone [https://github.com/Lesedi-code/Data-Engine.git](https://github.com/Lesedi-code/Data-Engine.git)
-cd "Data-Engine"
-python -m venv venv
-#PowerShell activation:
-.\venv\Scripts\Activate.ps1
-#OR Command Prompt activation:
-venv\Scripts\activate.bat
-
-## Step 2: Install dependencies
 pip install --upgrade pip
 pip install -r requirements.txt
-
-## Step 3: Start Infrastructure Services (Optional)
 docker-compose up -d
-
-## Step 4: Launch Local Ollama Service
 ollama serve
-
-## Step 5: Connect to the Mock/Live Enterprise Server (Terminal 1)
 python src/mock_openedge_server.py
-
-## Step 6: Run the Master Orchestrator Pipeline (Terminal 2)
 python -u src/pipeline.py
+```
 
-# 🧠 Engineering Design & Architecture Decisions
+---
 
-This section outlines the core engineering philosophy, architectural trade-offs, and design patterns implemented in the Data Engine to ensure scalability, maintainability, and enterprise readiness.
+# 🧠 Engineering Design & Architecture Decisions (The "Why")
 
-### 1. Configuration-Driven vs. Hardcoded ETL Pipelines
+### 1. Why We Eliminated Pandas From the Core Engine (DuckDB + Apache Arrow Zero-Copy)
+- **The Problem:** Early versions of Python pipelines materialize full tables as Pandas DataFrames (`df = table.to_pandas()`, `df.to_csv()`) for null checks, deduplication, and exports. That duplicates memory buffers across Python and C, blows up RAM on large datasets (OOM crashes), and breaks out-of-core execution.
+- **The Solution:** Every core module (`ingestion`, `quality`, `transformations`, `storage`, `database`, `pipeline`, `agent_rag`) now operates exclusively on **Apache Arrow tables** and **DuckDB vectorized SQL**:
+  - Null profiling reads Arrow validity bitmaps in $O(1)$ without scanning cells.
+  - Empty-row detection, `primary_key` deduplication, and YAML `imputation` run inside DuckDB SQL (`ROW_NUMBER() OVER (...)`, `COALESCE`).
+  - Gold CSV exports stream straight from C++ via `COPY gold.<table> TO ... (HEADER, DELIMITER ',')`.
+  - PostgreSQL synchronization streams Arrow RecordBatches in bounded 10,000-row chunks via SQLAlchemy instead of loading whole tables into Python memory.
+- **The Why:** Memory stays flat and predictable on consumer hardware while maintaining C++ throughput — eliminating the exact bottleneck that kills Pandas ETL scripts in production.
 
-- **The Challenge:** Traditional ETL pipelines hardcode transformation logic, source schemas, and table mappings directly into Python scripts. Adding a new dataset or modifying a column mapping requires rewriting core pipeline execution code, introducing regression risks and high maintenance overhead.
-- **The Solution:** We decoupled execution logic from configuration. The engine reads a central declarative matrix that dictates source paths, formats, schemas, and target layers.
-- **Engineering Takeaway:** *Demonstrates adherence to the Open-Closed Principle (SOLID) and production-grade engineering principles where code is reusable and business logic changes are handled via configuration rather than redeploying source code.*
+### 2. Why CLI-First Over a Custom Web GUI
+- **The Problem:** Building and maintaining a custom web GUI introduces frontend build chains, backend server state, CORS/auth boilerplate, and slower iteration cycles for something meant to run at terminal speed.
+- **The Solution:** Keep the engine 100% CLI-driven (`make run`, `make batch`, `make test`, `make reset`) with Rich terminal formatting and bounded previews (`tabulate` over 15-row Arrow slices). When visual table exploration is helpful, practitioners already have native DuckDB UI (`duckdb -ui data_engine.duckdb`), IDE database explorers (PostgreSQL), or downstream BI tools connected directly to Gold artifacts.
+- **The Why:** Maximum execution speed, zero UI maintenance overhead, and clean decoupling between the data engine and downstream consumers.
 
-### 2. Medallion Data Architecture (Bronze ➔ Silver ➔ Gold)
+### 3. Why Fail-Fast Resolution, Reject Capture & Hardened SQL Guardrails
+- **The Problem:** Silent failures destroy trust in data platforms — e.g., silently picking a default dataset when a CLI filename has a typo, silently dropping malformed CSV lines (`ignore_errors=True`), or allowing LLM-generated SQL comments (`/* ... */`) and multi-statement `;` injections to bypass regex guards.
+- **The Solution:**
+  - `resolve_dataset_key()` fails fast with a clear `FileNotFoundError` on unknown `--dataset` names.
+  - DuckDB `read_csv_auto(..., store_rejects=True)` routes malformed CSV rows to `Data/quarantine/*_ingest_rejects.csv` instead of discarding them.
+  - `validate_ai_sql_safety()` strips comments, blocks multi-statement `;` injections, enforces Bronze immutability, and verifies target confinement across `CREATE`, `INSERT`, `UPDATE`, `DELETE`, `ALTER`, `DROP`, and `MERGE`.
+- **The Why:** Every bad row is auditable, every mistyped batch job fails loudly, and AI-generated SQL cannot mutate upstream Bronze raw data or unintended tables.
 
-- **The Challenge:** Raw incoming data (multi-format CSVs, JSONs, Parquet, and Excel workbooks) often contains anomalies, duplicates, and missing values. Pushing raw data directly to reporting tools results in corrupted dashboards and incorrect business metrics.
-- **The Solution:** Implemented a strict 3-tier Medallion architecture:
-- **Bronze Layer:** Acts as a faithful, immutable landing zone preserving raw multi-format imports inside PostgreSQL staging tables with automated file discovery and size-gated format warnings.
-- **Silver Layer:** Standardizes data via deterministic cleaning, paired with an interactive AI transformation gate that permits local LLMs (Gemma) to draft, review, and execute safe DML/DDL queries with automatic transaction rollbacks on failure.
-- **Gold Layer:** Pre-computes business-ready aggregate tables (`gold_*`) and metrics designed for direct consumption by downstream BI tools.
-- **Engineering Takeaway:** *Shows a deep understanding of modern data engineering best practices, separating data ingestion, cleansing, and serving concerns.*
+### 4. Why Incremental SHA-256 Manifests & ACID Delta Lake
+- **The Problem:** Re-ingesting unchanged multi-hundred-MB raw files wastes compute, while plain CSV overwrites leave zero audit trail if upstream data corrupts a Gold output.
+- **The Solution:** `--batch --all` hashes raw files (`SHA-256`), skips unchanged files whose `gold.*` target already exists, logs every execution to `gold._pipeline_runs`, and commits Gold tables to **Delta Lake** (`Data/delta_lake/gold/`) with snapshot time-travel.
+- **The Why:** Gives local workflows the reliability guarantees of Databricks Auto Loader + Delta Lake at zero cloud cost.
 
-### 3. Containerized Isolation & Local-First Agility
-
-- **The Challenge:** Dependency drift and environmental inconsistencies disrupt deployments, especially when managing local PostgreSQL database instances alongside Python runtime environments.
-- **The Solution:** Containerized the database infrastructure using **Docker Compose** while keeping execution lightweight and flexible via local virtual environments on Apple Silicon (macOS M4 Pro).
-- **The Architectural Win:** Balances robust containerized database persistence with lightning-fast local Python runtime execution for local AI assistant loops (Ollama).
-- **Engineering Takeaway:** *Proves proficiency in modern infrastructure orchestration, local-first LLM tooling, and creating seamless developer workflows.*
-
-### 4. High-Performance Bulk Streaming & Ingestion
-
-- **The Challenge:** Standard Python-based data tools (like Pandas) force entire datasets into system RAM. When processing massive analytical volumes (such as 250 million+ rows), this instantly triggers Out-Of-Memory (OOM) crashes the moment the input file footprint exceeds available memory.
-- **The Solution:** Bypassed Pandas memory bottlenecks entirely by leveraging DuckDB’s out-of-core, vectorized columnar architecture. Instead of loading files into RAM, DuckDB streams compressed data blocks and executes analytical operations directly off disk. Combined with optimized chunked batching (e.g., 500k-row windows), the system maintains a flat, predictable RAM footprint regardless of dataset scale.
-- **Engineering Takeaway:** Enables high-performance local processing of enterprise-scale datasets on standard developer hardware without requiring expensive cloud cluster memory scaling.
-
-### 5. Fault-Tolerant Graceful Degradation (Production Resilience)
-
-- **The Challenge:** Hard infrastructural dependencies (such as containerized PostgreSQL nodes, database clusters, or external AI/LLM daemons) introduce single points of failure. In standard pipelines, a transient network drop or an offline service instantly crashes the job, triggering expensive on-call alerts and failing SLA requirements.
-- **The Solution:** Implemented robust try-except runtime telemetry and connection probes that dynamically detect infrastructure availability. If primary storage nodes or LLM services are unreachable, the engine seamlessly degrades to a standalone local DuckDB OLAP mode with structured fallback logging—preventing pipeline termination.
-- **Engineering Takeaway:** *Ensures enterprise-grade high availability and uninterrupted operational uptime, protecting critical data workflows against edge-case infrastructure failures and offline environments.*
-
-### 6. Security & Database Portability
-
-- **Environment-Variable Credential Handling:** For hackathon evaluation and zero-friction setup, default local container credentials (`postgres/postgres`) are provided in `docker-compose.yml`. In enterprise deployments, database authentication is decoupled via environment variables (`DB_USER`, `DB_PASSWORD`, `DB_HOST`), ensuring zero hardcoded secrets in production.
-- **Database Agnosticism (SQLAlchemy Abstraction):** The staging persistence layer uses SQLAlchemy engine abstractions. Changing the underlying target from PostgreSQL to MySQL, SQLite, or SQL Server requires only swapping the connection string in the configuration matrix—no pipeline code modifications required.
-- **Standalone Embedded OLAP (Zero-DB Mode):** If no staging database (PostgreSQL/MySQL) is provisioned, the engine degrades gracefully to run 100% locally via DuckDB against static `.csv`, `.parquet`, `.xlsx`, and `.json` files without requiring an active external database server.
+### 5. Configuration-Driven & Fault-Tolerant Degradation
+- **Configuration Matrix (`config/pipeline.yaml`):** Paths (`raw`, `quarantine`, `gold`, `delta`), `duckdb_path`, `auto_sniff_sample_size`, `ai_gate` retries/timeouts, and per-dataset `primary_key` + `imputation` rules live in YAML, not hardcoded in Python.
+- **Graceful Degradation:** Containerized PostgreSQL and local Ollama services are probed at runtime; if either is unavailable, the engine transparently runs on embedded DuckDB OLAP with structured logging in `pipeline_execution.log`.

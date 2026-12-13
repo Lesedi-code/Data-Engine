@@ -1,17 +1,41 @@
 targets:
   local_postgres:
     connection_uri: "postgresql://engine_user:change_me@postgres_db:5432/staging_db"
+
 directories:
   raw: "Data/raw"
   silver_staging: "Data/silver_staging"
+  gold: "Data/gold"
   gold_exports: "Data/gold_exports"
+  quarantine: "Data/quarantine"
+  delta: "Data/delta_lake"
+
+engine:
+  zero_copy_arrow: true
+  batch_auto_approve: true
+  duckdb_path: "data_engine.duckdb"
+
+ai_gate:
+  default_model: "gemma4:e4b"
+  max_retries: 2
+  timeout_seconds: 60
 
 datasets:
+  dirty_cafe_sales:
+    file_name: "dirty_cafe_sales.csv"
+    format: "CSV"
+    primary_key: "transaction_id"
+    quarantine_enabled: true
+    imputation:
+      payment_method: "Unknown"
+      location: "Main Branch"
+
   products:
     file_name: "products.csv"
     format: "CSV"
     primary_key: "id"
     group_by: "category_id"
 
-ingestion: []
-    
+ingestion:
+  chunk_size_mb: 50
+  auto_sniff_sample_size: 100000

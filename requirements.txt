@@ -2,13 +2,14 @@
 rich==15.0.0
 PyYAML==6.0.3
 python-dotenv==1.2.2
+requests==2.34.2
 
-# Data Engine & Analytics (DuckDB & Delta Lake)
+# Data Engine & Analytics (DuckDB, Apache Arrow & Delta Lake — Zero Pandas Core)
 duckdb==1.5.4
 duckdb_engine==0.17.0
 deltalake==1.6.6
-pandas==3.0.3
 pyarrow==24.0.0
+openpyxl==3.1.5
 
 # Database Connectivity (PostgreSQL & MySQL)
 SQLAlchemy==2.0.51

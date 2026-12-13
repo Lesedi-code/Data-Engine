@@ -1,6 +1,9 @@
 # Runtime and Database files
 *.duckdb
+*.duckdb.wal
 *.log
+Data/delta_lake/
+Data/quarantine/
 
 # Local virtual environment sandbox
 venv/
