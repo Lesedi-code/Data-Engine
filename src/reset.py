@@ -1,106 +1,137 @@
 import argparse
 import os
 import shutil
+import sys
 import duckdb
-import yaml
-from sqlalchemy import create_engine, text
-from sqlalchemy.engine import make_url
+from sqlalchemy import text
+
+# Ensure root workspace directory is in python search path
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from src.core.config import load_config
+from src.core.database import get_db_engine
+
+_UNSET = object()
 
 
-def load_config(config_path: str = "config/pipeline.yaml") -> dict:
-    """Load configuration settings from YAML."""
-    if not os.path.exists(config_path):
-        return {}
-    with open(config_path, "r") as f:
-        return yaml.safe_load(f)
+def _resolve_path(path: str, base_dir: str = PROJECT_ROOT) -> str:
+    """Resolve relative paths against the project root."""
+    if os.path.isabs(path):
+        return path
+    return os.path.join(base_dir, path)
 
 
-def get_db_engine(config: dict):
-    """Establish SQLAlchemy engine for PostgreSQL if available."""
-    targets = config.get("targets", {})
-    local_pg = targets.get("local_postgres", {})
-    uri = local_pg.get("connection_uri")
-
-    if not uri:
-        db_cfg = config.get("database", {})
-        user = db_cfg.get("user", "postgres")
-        password = db_cfg.get("password", "postgres")
-        host = db_cfg.get("host", "localhost")
-        port = db_cfg.get("port", 5432)
-        dbname = db_cfg.get("dbname", "staging_db")
-        uri = f"postgresql://{user}:{password}@{host}:{port}/{dbname}"
-
-    try:
-        url_obj = make_url(uri)
-        if not os.path.exists("/.dockerenv") and url_obj.host in ["postgres_db", "postgres"]:
-            url_obj = url_obj._replace(host="localhost")
-        return create_engine(url_obj)
-    except Exception:
-        return None
+def _clear_directory(path: str, recreate: bool = False) -> bool:
+    """Remove a directory if it exists, optionally recreating it empty."""
+    if not path:
+        return False
+    resolved = _resolve_path(path)
+    if not os.path.exists(resolved):
+        return False
+    shutil.rmtree(resolved)
+    if recreate:
+        os.makedirs(resolved, exist_ok=True)
+    print(f"✔ Cleared local directory: {path}")
+    return True
 
 
-def reset_medallion_environment(layer: str = "all"):
-    """Resets specific or all Medallion layers except Bronze, preserving raw data."""
-    # Filter out 'bronze' to ensure raw data schemas are never dropped during a reset
-    requested_layers = ["bronze", "silver", "gold"] if layer.lower() in ["all", "full"] else [layer.lower()]
-    target_layers = [l for l in requested_layers if l != "bronze"]
-    
-    if "bronze" in requested_layers:
+def reset_medallion_environment(
+    layer: str = "all",
+    config_path: str = "config/pipeline.yaml",
+    db_path: str = None,
+    config: dict = None,
+    engine=_UNSET,
+):
+    """Reset Silver and/or Gold Medallion layers across DuckDB, PostgreSQL, Delta Lake, and exports while preserving Bronze."""
+    normalized_layer = (layer or "all").strip().lower()
+    if normalized_layer not in {"all", "full", "silver", "gold", "bronze"}:
+        raise ValueError(f"Invalid layer '{layer}'. Choose from: silver, gold, all.")
+
+    if normalized_layer == "bronze":
         print("\nℹ [Notice] Bronze schema is protected and will NOT be wiped.")
+        return
 
-    print(f"\n================================================================================")
-    print(f"                      DATA ENGINE - RESET (EXCEPT BRONZE)                       ")
-    print(f"================================================================================")
+    target_layers = ["silver", "gold"] if normalized_layer in {"all", "full"} else [normalized_layer]
 
-    # 1. Reset DuckDB OLAP schemas (excluding bronze)
-    db_file = "data_engine.duckdb"
-    if os.path.exists(db_file):
+    if config is None:
+        config = load_config(_resolve_path(config_path))
+
+    print("\n================================================================================")
+    print("                      DATA ENGINE - RESET (SILVER & GOLD)                       ")
+    print("================================================================================")
+    print("ℹ [Notice] Bronze schema and raw/quarantine data are preserved.")
+
+    # 1. Reset DuckDB OLAP schemas
+    configured_db = db_path or config.get("engine", {}).get("duckdb_path", "data_engine.duckdb")
+    resolved_db = _resolve_path(configured_db)
+    if os.path.exists(resolved_db):
         try:
-            con = duckdb.connect(db_file)
-            for l in target_layers:
-                con.execute(f"DROP SCHEMA IF EXISTS {l} CASCADE;")
-                con.execute(f"CREATE SCHEMA {l};")
-                print(f"✔ [DuckDB] Reset schema -> {l}")
-            con.close()
+            con = duckdb.connect(resolved_db)
+            try:
+                for target in reversed(target_layers):
+                    con.execute(f"DROP SCHEMA IF EXISTS {target} CASCADE;")
+                    con.execute(f"CREATE SCHEMA {target};")
+                    print(f"✔ [DuckDB] Reset schema -> {target}")
+            finally:
+                con.close()
         except Exception as e:
             print(f"[WARN] Could not reset DuckDB schemas: {e}")
 
-    # 2. Reset PostgreSQL schemas (excluding bronze)
-    config = load_config("config/pipeline.yaml")
-    engine = get_db_engine(config)
-    if engine:
+    # 2. Reset PostgreSQL staging schemas (if reachable)
+    pg_engine = get_db_engine(config) if engine is _UNSET else engine
+    if pg_engine:
         try:
-            with engine.begin() as conn:
-                for l in target_layers:
-                    conn.execute(text(f'DROP SCHEMA IF EXISTS "{l}" CASCADE;'))
-                    conn.execute(text(f'CREATE SCHEMA "{l}";'))
-                    print(f"✔ [PostgreSQL] Reset schema -> staging_db.{l}")
+            with pg_engine.begin() as conn:
+                for target in reversed(target_layers):
+                    conn.execute(text(f'DROP SCHEMA IF EXISTS "{target}" CASCADE;'))
+                    conn.execute(text(f'CREATE SCHEMA "{target}";'))
+                    print(f"✔ [PostgreSQL] Reset schema -> staging_db.{target}")
         except Exception as e:
             print(f"[WARN] PostgreSQL reset skipped or failed: {e}")
 
-    # 3. Clean local staging/export directories if needed
+    # 3. Clean local staging, Gold CSV exports, and Delta Lake layer directories
     dirs = config.get("directories", {})
-    if layer.lower() in ["all", "full", "silver"]:
-        silver_dir = dirs.get("silver_staging", "Data/silver_staging")
-        if os.path.exists(silver_dir):
-            shutil.rmtree(silver_dir)
-            os.makedirs(silver_dir, exist_ok=True)
-            print(f"✔ Cleared local directory: {silver_dir}")
+    delta_root = dirs.get("delta") or "Data/delta_lake"
 
-    if layer.lower() in ["all", "full", "gold"]:
-        gold_dir = dirs.get("gold_exports", "Data/gold_exports")
-        if os.path.exists(gold_dir):
-            shutil.rmtree(gold_dir)
-            os.makedirs(gold_dir, exist_ok=True)
-            print(f"✔ Cleared local directory: {gold_dir}")
+    layer_dirs = {
+        "silver": [
+            (dirs.get("silver"), False),
+            (dirs.get("silver_staging") or "Data/silver_staging", False),
+            (os.path.join(delta_root, "silver"), False),
+        ],
+        "gold": [
+            (dirs.get("gold") or "Data/gold", True),
+            (dirs.get("gold_exports"), False),
+            (os.path.join(delta_root, "gold"), False),
+        ],
+    }
 
-    print("================================================================================\n")
-    print("✔ Environment successfully reset (Bronze raw data preserved).")
+    seen_paths = set()
+    for target in target_layers:
+        for dir_path, recreate in layer_dirs.get(target, []):
+            if not dir_path:
+                continue
+            norm = os.path.normpath(_resolve_path(dir_path))
+            if norm in seen_paths:
+                continue
+            seen_paths.add(norm)
+            _clear_directory(dir_path, recreate=recreate)
+
+    print("================================================================================")
+    print(f"✔ Reset complete for: {', '.join(target_layers)} (Bronze raw data preserved).\n")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Data Engine Layer Reset Utility")
-    parser.add_argument("--layer", type=str, default="all", help="Target layer to reset (silver, gold, or all).")
+    parser = argparse.ArgumentParser(description="Data Engine Layer Reset Utility (Silver & Gold)")
+    parser.add_argument(
+        "--layer",
+        type=str,
+        default="all",
+        choices=["silver", "gold", "all", "full"],
+        help="Target layer to reset (silver, gold, or all).",
+    )
     args = parser.parse_args()
 
     reset_medallion_environment(layer=args.layer)
