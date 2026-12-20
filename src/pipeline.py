@@ -7,8 +7,6 @@ from sqlalchemy import text
 import pyarrow as pa
 import pyarrow.csv as pacsv
 from rich.console import Console
-import pyarrow as pa
-import pyarrow.csv as pacsv
 import pyarrow.parquet as pq
 
 # Ensure root workspace directory is in python search path
@@ -224,9 +222,9 @@ def run_structured_pipeline(
             print(f"   • Target Table   : bronze.{table_name}")
             print(f"   • Total Rows     : {row_count:,}")
             storage_msg = (
-                "Persisted in DuckDB and synchronized with PostgreSQL staging."
+                "Persisted in DuckDB and synchronized with Database staging."
                 if engine
-                else "Persisted in DuckDB OLAP (PostgreSQL disabled)."
+                else "Persisted in DuckDB OLAP (Database disabled)."
             )
             print(f"   • Storage Status : {storage_msg}")
         except Exception:
@@ -314,9 +312,9 @@ def run_structured_pipeline(
             print(f"   • Target Table   : silver.{table_name}")
             print(f"   • Total Rows     : {row_count:,}")
             storage_msg = (
-                "Persisted in DuckDB and synchronized with PostgreSQL staging."
+                "Persisted in DuckDB and synchronized with Database staging."
                 if engine
-                else "Persisted in DuckDB OLAP (PostgreSQL disabled)."
+                else "Persisted in DuckDB OLAP (Database disabled)."
             )
             print(f"   • Storage Status : {storage_msg}")
         except Exception:
@@ -389,7 +387,7 @@ def run_structured_pipeline(
     duration = time.time() - start_time
     _record_pipeline_run(duck_con, table_name, record_count, gold_arrow.num_rows, duration, delta_path)
 
-    sql_engine_label = "DuckDB OLAP + PostgreSQL Staging" if engine else "DuckDB OLAP Only (PostgreSQL Disabled)"
+    sql_engine_label = "DuckDB OLAP + Database Staging" if engine else "DuckDB OLAP Only (Database Disabled)"
     print(f"\n================================================================================")
     print(" ⏱️ [PIPELINE TELEMETRY METRICS]")
     print(f"   • Target Dataset  : {table_name}")
@@ -463,8 +461,8 @@ def execute_pipeline(args=None):
     duck_con = get_duckdb_connection(duckdb_path)
 
     duckdb_only = bool(args and getattr(args, "duckdb_only", False))
-    pg_engine = None if duckdb_only else get_db_engine(config)
-    active_engine = pg_engine
+    db_engine = None if duckdb_only else get_db_engine(config)
+    active_engine = db_engine
 
     if args and getattr(args, "inspect_delta", False):
         explore_delta_lake_history(config)
@@ -521,8 +519,8 @@ def execute_pipeline(args=None):
         print("   [1] 📂 Local Raw Files (CSV, Parquet, JSON, Excel from Structured_dataset)")
         print("   [2] 🚀 Progress OpenEdge PASOE REST API (Live Enterprise Stream)")
         print("   [3] ⏳ Delta Lake Time-Travel & Audit History Explorer")
-        print("   [4] 🦆 Direct DuckDB SQL Console (Query & Transform without Postgres/LLM)")
-        print("   [5] 🔌 Toggle Storage Mode (Switch DuckDB-Only vs DuckDB + PostgreSQL)")
+        print("   [4] 🦆 Direct DuckDB SQL Console (Query & Transform without Database/LLM)")
+        print("   [5] 🔌 Toggle Storage Mode (Switch DuckDB-Only vs DuckDB + Database)")
         print("   [6] 🚪 Exit Pipeline")
         print("================================================================================")
 
@@ -546,15 +544,15 @@ def execute_pipeline(args=None):
         elif choice == "5":
             if active_engine is not None:
                 active_engine = None
-                print("✔ Switched to DuckDB OLAP Only mode (PostgreSQL sync disabled for this session).")
+                print("✔ Switched to DuckDB OLAP Only mode (Database sync disabled for this session).")
             else:
-                if pg_engine is None:
-                    pg_engine = get_db_engine(config)
-                if pg_engine is not None:
-                    active_engine = pg_engine
-                    print("✔ Switched to Dual-Engine mode (DuckDB + PostgreSQL).")
+                if db_engine is None:
+                    db_engine = get_db_engine(config)
+                if db_engine is not None:
+                    active_engine = db_engine
+                    print("✔ Switched to Dual-Engine mode (DuckDB + Database).")
                 else:
-                    print("⚠️ PostgreSQL is unreachable; remaining in DuckDB OLAP Only mode.")
+                    print("⚠️ Database is unreachable; remaining in DuckDB OLAP Only mode.")
         elif choice == "6":
             console.print("[bold bright_green]✔ Pipeline complete.[/bold bright_green]")
             print("Shutting down Data Engine. Goodbye!")
@@ -569,7 +567,7 @@ if __name__ == "__main__":
     parser.add_argument("--batch", "--headless", dest="batch", action="store_true", help="Run pipeline headlessly without interactive terminal prompts")
     parser.add_argument("--all", action="store_true", help="Process all discovered datasets incrementally in batch mode")
     parser.add_argument("--force", action="store_true", help="Re-process unchanged datasets even if SHA-256 matches manifest")
-    parser.add_argument("--duckdb-only", action="store_true", help="Run exclusively on DuckDB OLAP without PostgreSQL synchronization")
+    parser.add_argument("--duckdb-only", action="store_true", help="Run exclusively on DuckDB OLAP without Database synchronization")
     parser.add_argument("--dataset", "-d", type=str, default=None, help="Target dataset name or file name (e.g., dirty_cafe_sales.csv)")
     parser.add_argument("--source", "-s", type=str, choices=["local", "openedge"], default="local", help="Data source: local files or live OpenEdge API stream")
     parser.add_argument("--table", "-t", type=str, default="inventory", help="Target table/endpoint name when using OpenEdge source")
