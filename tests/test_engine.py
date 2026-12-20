@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from src.agent_rag import AgenticRAG
 from src.core.config import load_config
-from src.core.database import persist_data
+from src.core.database import get_db_engine, persist_data
 from src.ingestion.readers import (
     get_discovered_datasets,
     load_raw_dataset,
@@ -24,7 +24,13 @@ from src.pipeline import run_batch_all_datasets, run_structured_pipeline
 from src.quality.assertions import run_data_quality_assertions
 from src.reset import reset_medallion_environment
 from src.storage.delta_lake import get_delta_history, persist_delta_lake
+from src.transformations.ai_gate import (
+    build_silver_clean_sql,
+    build_silver_dedup_sql,
+    execute_direct_duckdb_sql,
+)
 from src.transformations.safety import validate_ai_sql_safety
+from src.transformations.self_healing import execute_sql_with_self_healing
 
 
 class TestEngineConfig(unittest.TestCase):
@@ -101,6 +107,75 @@ class TestSafetyShield(unittest.TestCase):
             is_safe, reason = validate_ai_sql_safety(safe_query, target_table="cafe_sales", target_schema="silver")
             self.assertTrue(is_safe, f"Valid query was incorrectly blocked: {reason}")
             self.assertEqual(reason, "Safe")
+
+    def test_direct_duckdb_sql_and_mutation_preview(self):
+        duck_con = duckdb.connect(":memory:")
+        try:
+            duck_con.execute("CREATE SCHEMA bronze; CREATE SCHEMA silver;")
+            duck_con.execute("CREATE TABLE bronze.cafe_sales (id INT, location VARCHAR);")
+            duck_con.execute("INSERT INTO bronze.cafe_sales VALUES (1, 'UNKNOWN'), (2, 'Takeaway');")
+            duck_con.execute("CREATE TABLE silver.cafe_sales AS SELECT * FROM bronze.cafe_sales;")
+
+            # Direct DuckDB SQL blocks Bronze mutation
+            _, ok_bronze, _ = execute_direct_duckdb_sql(
+                "DELETE FROM bronze.cafe_sales WHERE id = 1;", duck_con, engine=None
+            )
+            self.assertFalse(ok_bronze)
+
+            # Direct DuckDB SQL updates Silver and returns actual rows (not Count: 2)
+            preview_tbl, ok_silver, msg = execute_direct_duckdb_sql(
+                "CREATE OR REPLACE TABLE silver.cafe_sales AS SELECT id, CASE WHEN UPPER(TRIM(location)) = 'UNKNOWN' THEN NULL ELSE location END AS location FROM silver.cafe_sales;",
+                duck_con,
+                engine=None,
+                table_name="cafe_sales",
+                schema="silver",
+            )
+            self.assertTrue(ok_silver, msg)
+            self.assertEqual(preview_tbl.num_rows, 2)
+            self.assertEqual(preview_tbl.column("location").to_pylist(), [None, "Takeaway"])
+
+            # Self-healing wrapper also returns updated table preview on mutation
+            sh_tbl, sh_ok, _ = execute_sql_with_self_healing(
+                "CREATE OR REPLACE TABLE silver.cafe_sales AS SELECT id, COALESCE(location, 'Cleared') AS location FROM silver.cafe_sales;",
+                duck_con,
+                engine=None,
+                table_name="cafe_sales",
+                schema="silver",
+                model="test-model",
+                messages=[],
+            )
+            self.assertTrue(sh_ok)
+            self.assertEqual(sh_tbl.column("location").to_pylist(), ["Cleared", "Takeaway"])
+
+            # Built-in .clean and .dedup Silver helpers
+            duck_con.execute(
+                "CREATE OR REPLACE TABLE silver.cafe_sales AS SELECT 1 AS id, '  ERROR ' AS location UNION ALL SELECT 1, 'UNKNOWN' UNION ALL SELECT 2, 'In-store';"
+            )
+            clean_sql = build_silver_clean_sql(duck_con, "silver", "cafe_sales")
+            cleaned_prev, ok_clean, _ = execute_direct_duckdb_sql(
+                clean_sql, duck_con, engine=None, table_name="cafe_sales", schema="silver"
+            )
+            self.assertTrue(ok_clean)
+            self.assertEqual(cleaned_prev.column("location").to_pylist(), [None, None, "In-store"])
+
+            dedup_sql = build_silver_dedup_sql("silver", "cafe_sales", key_col="id")
+            dedup_prev, ok_dedup, _ = execute_direct_duckdb_sql(
+                dedup_sql, duck_con, engine=None, table_name="cafe_sales", schema="silver"
+            )
+            self.assertTrue(ok_dedup)
+            self.assertEqual(dedup_prev.num_rows, 2)
+
+            # Portable multi-dialect SQL staging via SQLAlchemy URI
+            sqlite_cfg = {"targets": {"database": {"connection_uri": "sqlite:///:memory:"}}}
+            sqlite_engine = get_db_engine(sqlite_cfg)
+            self.assertIsNotNone(sqlite_engine)
+            persist_data(dedup_prev, "cafe_sales", "silver", sqlite_engine, duck_con)
+            with sqlite_engine.connect() as conn:
+                from sqlalchemy import text
+                cnt = conn.execute(text("SELECT COUNT(*) FROM silver_cafe_sales")).scalar()
+                self.assertEqual(cnt, 2)
+        finally:
+            duck_con.close()
 
 
 class TestDataQualityAndQuarantine(unittest.TestCase):

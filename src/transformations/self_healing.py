@@ -4,7 +4,12 @@ import requests
 import pyarrow as pa
 
 from src.core.database import sync_duckdb_to_postgres
-from src.transformations.safety import validate_ai_sql_safety
+from src.transformations.safety import _strip_sql_comments, validate_ai_sql_safety
+
+
+def _is_read_query(sql: str) -> bool:
+    stripped = _strip_sql_comments(sql).upper()
+    return bool(re.match(r"^(SELECT|WITH|DESCRIBE|SHOW|SUMMARIZE)\b", stripped))
 
 
 def execute_sql_with_self_healing(
@@ -22,6 +27,7 @@ def execute_sql_with_self_healing(
     Self-Healing SQL Execution Loop (Zero Pandas):
     Executes AI SQL against DuckDB returning a PyArrow Table. On compilation/runtime error,
     feeds the DuckDB error trace back to Ollama for automated repair.
+    For table mutations, returns a preview slice of the updated target table rather than DuckDB's Count(1) row.
     """
     current_sql = initial_sql
     attempts = 0
@@ -35,9 +41,13 @@ def execute_sql_with_self_healing(
 
         try:
             print(f"🔍 [AI-SQL] Executing query (Attempt {attempts + 1}):\n{current_sql}")
+            is_read = _is_read_query(current_sql)
             result_arrow = duck_con.execute(current_sql).to_arrow_table()
 
-            sync_duckdb_to_postgres(duck_con, engine, table_name, schema_name=schema)
+            if not is_read:
+                sync_duckdb_to_postgres(duck_con, engine, table_name, schema_name=schema)
+                # Fetch updated target table preview so user immediately verifies the mutation
+                result_arrow = duck_con.execute(f"SELECT * FROM {schema}.{table_name} LIMIT 15").to_arrow_table()
 
             if attempts > 0:
                 print(f"✨ [Self-Healing Success] Ollama auto-corrected the SQL query on attempt {attempts + 1}!")

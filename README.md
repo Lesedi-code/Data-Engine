@@ -131,9 +131,22 @@ Useful CLI flags on `src/pipeline.py`:
 python -u src/pipeline.py --batch --dataset dirty_cafe_sales.csv   # Process one dataset headlessly
 python -u src/pipeline.py --batch --all                            # Incrementally process all changed datasets
 python -u src/pipeline.py --batch --all --force                    # Force re-processing ignoring SHA-256 manifest
+python -u src/pipeline.py --duckdb-only                            # Run on embedded DuckDB only (no external SQL sync)
 python -u src/pipeline.py --inspect-delta                          # Open Delta Lake snapshot time-travel explorer
 python src/reset.py --layer gold                                   # Reset only Gold (or silver / all)
 ```
+
+### Interactive Silver Modes & Direct DuckDB SQL Shell
+At the Silver gate (or via Master Menu option `[4] Direct DuckDB SQL Console`), you can work **with or without Ollama and PostgreSQL**:
+- **Ollama AI Chat:** Includes column distinct-value hints (preserving exact tokens like `'UNKNOWN'` / `'ERROR'`), automatic 15-row previews after SQL mutations, self-healing retries, and `done` / `.done` exit.
+- **Direct DuckDB SQL Shell (Zero LLM / Zero External DB):** Supports multi-line queries ending with `;`, `--` comments, Bronze immutability protection, and quick Silver shortcuts:
+  - `.preview` — preview top 15 rows
+  - `.profile` — run DuckDB `SUMMARIZE` profiling
+  - `.columns` — list exact column names & types
+  - `.clean` — trim strings and nullify `'ERROR'`, `'UNKNOWN'`, `'N/A'`, `''` across text columns
+  - `.dedup [col]` — deduplicate by primary key (or full row)
+  - `.done` — exit back to Silver review / Gold promotion
+- **Storage Mode Toggle (`[5]` on Master Menu):** Switch dynamically between `DuckDB + External SQL` and `DuckDB OLAP Only`.
 
 ### Step-by-Step Terminal Setup (macOS / Linux)
 
@@ -209,6 +222,9 @@ python -u src/pipeline.py
 - **The Solution:** `--batch --all` hashes raw files (`SHA-256`), skips unchanged files whose `gold.*` target already exists, logs every execution to `gold._pipeline_runs`, and commits Gold tables to **Delta Lake** (`Data/delta_lake/gold/`) with snapshot time-travel.
 - **The Why:** Gives local workflows the reliability guarantees of Databricks Auto Loader + Delta Lake at zero cloud cost.
 
-### 5. Configuration-Driven & Fault-Tolerant Degradation
-- **Configuration Matrix (`config/pipeline.yaml`):** Paths (`raw`, `quarantine`, `gold`, `delta`), `duckdb_path`, `auto_sniff_sample_size`, `ai_gate` retries/timeouts, and per-dataset `primary_key` + `imputation` rules live in YAML, not hardcoded in Python.
-- **Graceful Degradation:** Containerized PostgreSQL and local Ollama services are probed at runtime; if either is unavailable, the engine transparently runs on embedded DuckDB OLAP with structured logging in `pipeline_execution.log`.
+### 5. Configuration-Driven, Multi-Dialect Connections & Fault-Tolerant Degradation
+- **Configuration Matrix (`config/pipeline.yaml`):**
+  - **External SQL Staging (`targets.database.connection_uri` or `targets.local_postgres.connection_uri`):** Supports PostgreSQL (`psycopg2-binary`), MySQL (`mysql-connector-python`), and Microsoft SQL Server (`pymssql` or `pyodbc`). Startup probes verify schema `CREATE` privileges and emit clear remediation SQL if restricted.
+  - **OpenEdge Endpoint (`sources.openedge.base_url`):** Configurable REST endpoint for live PASOE streams.
+  - **Pipeline Rules:** Paths (`raw`, `quarantine`, `gold`, `delta`), `duckdb_path`, `auto_sniff_sample_size`, `ai_gate` retries/timeouts, and per-dataset `primary_key`, `deduplicate`, `drop_empty`, and `imputation` rules live in YAML, not hardcoded in Python.
+- **Graceful Degradation (Embedded DuckDB Mode):** If no external database or Ollama service is reachable (ideal for students and local edge runs), the engine operates 100% natively on embedded DuckDB (`data_engine.duckdb`) with structured logging in `pipeline_execution.log`.

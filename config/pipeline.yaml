@@ -1,6 +1,14 @@
 targets:
+  # Supported SQLAlchemy URIs (set targets.database or targets.local_postgres):
+  # - PostgreSQL: postgresql://engine_user:change_me@postgres_db:5432/staging_db
+  # - MySQL:      mysql+mysqlconnector://user:pass@localhost:3306/staging_db
+  # - SQL Server: mssql+pyodbc://user:pass@localhost:1433/staging_db?driver=ODBC+Driver+18+for+SQL+Server
   local_postgres:
     connection_uri: "postgresql://engine_user:change_me@postgres_db:5432/staging_db"
+
+sources:
+  openedge:
+    base_url: "http://localhost:8080/api/v1/records"
 
 directories:
   raw: "Data/raw"
