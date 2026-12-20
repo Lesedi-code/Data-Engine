@@ -128,7 +128,16 @@ def get_db_engine(config: dict):
             with target_engine.begin() as conn:
                 for schema in ["bronze", "silver", "gold"]:
                     conn.execute(text(f"CREATE SCHEMA IF NOT EXISTS {schema}"))
-                # Check schema write permissions up front so user gets one clear diagnostic
+
+                # Attempt ownership transfer for silver and gold (bronze already owned by engine_user)
+                pg_user = url_obj.username or conn.execute(text("SELECT current_user")).scalar()
+                for schema in ("silver", "gold"):
+                    try:
+                        conn.execute(text(f'ALTER SCHEMA "{schema}" OWNER TO "{pg_user}"'))
+                    except Exception:
+                        pass
+
+                # Existing check (around line 134 in your screenshot)
                 missing_privs = []
                 for schema in ["bronze", "silver", "gold"]:
                     can_create = conn.execute(
