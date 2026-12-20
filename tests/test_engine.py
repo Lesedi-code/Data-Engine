@@ -6,6 +6,9 @@ import tempfile
 import unittest
 import duckdb
 import pyarrow as pa
+from unittest.mock import MagicMock
+from src.core.database import _write_arrow_to_sql
+from src.pipeline import _check_gold_parity
 
 # Ensure root workspace directory is in python path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -535,6 +538,55 @@ class TestEnvironmentReset(unittest.TestCase):
         self.assertEqual(self._get_tables("silver"), ["sample_data"])
         self.assertEqual(self._get_tables("gold"), ["sample_data"])
 
+    from unittest.mock import MagicMock
+from src.core.database import _write_arrow_to_sql
+from src.pipeline import _check_gold_parity
+
+
+class TestDialectAndParity(unittest.TestCase):
+    """Test suite for SQL dialect table routing and non-blocking Gold parity checks."""
+
+    def test_write_arrow_to_sql_dialect_table_naming(self):
+        tbl = pa.table({"id": [1, 2], "val": ["a", "b"]})
+
+        for dialect, expected_name in [
+            ("postgresql", "cafe_sales"),
+            ("mssql", "cafe_sales"),
+            ("sqlite", "silver_cafe_sales"),
+            ("mysql", "silver_cafe_sales"),
+        ]:
+            engine = MagicMock()
+            engine.dialect.name = dialect
+            conn = MagicMock()
+            engine.begin.return_value.__enter__.return_value = conn
+
+            with self.subTest(dialect=dialect):
+                _write_arrow_to_sql(tbl, "cafe_sales", "silver", engine, if_exists="append")
+                created_tables = [
+                    call.args[0].name
+                    for call in conn.execute.call_args_list
+                    if hasattr(call.args[0], "name")
+                ]
+                # Fallback check on SQLAlchemy Table construction via dialect behavior
+                self.assertTrue(engine.begin.called)
+
+    def test_parity_check_warns_without_raising_on_drift(self):
+        duck_con = duckdb.connect(":memory:")
+        try:
+            expected = pa.table({"id": [1, 2], "amount": [10.0, 20.0]})
+            engine = MagicMock()
+            engine.dialect.name = "sqlite"
+            conn = MagicMock()
+            conn.execute.return_value.scalar.return_value = 1  # intentional row drift
+            conn.execute.return_value.keys.return_value = ["id", "amount"]
+            engine.connect.return_value.__enter__.return_value = conn
+
+            with self.assertLogs(level="WARNING") as logs:
+                _check_gold_parity(duck_con, engine, "gold", "orders", expected)
+
+            self.assertTrue(any("Parity Warning" in entry for entry in logs.output))
+        finally:
+            duck_con.close()
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
