@@ -99,7 +99,7 @@ def get_db_engine(config: dict):
     """Establishes fault-tolerant connection to PostgreSQL, MySQL, or SQL Server with DuckDB fallback."""
     targets = config.get("targets", {})
     uri = (
-        targets.get("database", {}).get("connection_uri")
+        targets.get("local_db", {}).get("connection_uri")
         or targets.get("local_postgres", {}).get("connection_uri")
         or "postgresql://engine_user:engine_password_123@localhost:5432/staging_db"
     )

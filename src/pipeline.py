@@ -2,10 +2,14 @@ import argparse
 import logging
 import os
 import sys
-import time
+import time 
+from sqlalchemy import text
 import pyarrow as pa
 import pyarrow.csv as pacsv
 from rich.console import Console
+import pyarrow as pa
+import pyarrow.csv as pacsv
+import pyarrow.parquet as pq
 
 # Ensure root workspace directory is in python search path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -121,6 +125,42 @@ def _record_pipeline_run(
     except Exception as e:
         logging.warning(f"Could not log run telemetry for {table_name}: {e}")
 
+def _check_gold_parity(duck_con, engine, schema_name: str, table_name: str, expected_arrow: pa.Table):
+    """Non-blocking row-count and column parity check between DuckDB and external SQL staging."""
+    if not engine:
+        return
+    try:
+        dialect = engine.dialect.name
+        supports_schemas = dialect in ("postgresql", "mssql")
+        expected_cols = [c.lower() for c in expected_arrow.column_names]
+        expected_rows = expected_arrow.num_rows
+
+        with engine.connect() as conn:
+            if supports_schemas:
+                qualified = f'"{schema_name}"."{table_name}"' if dialect == "postgresql" else f"[{schema_name}].[{table_name}]"
+                sql_rows = conn.execute(text(f"SELECT COUNT(*) FROM {qualified}")).scalar()
+                sample = conn.execute(text(f"SELECT * FROM {qualified} LIMIT 0"))
+            else:
+                flat_table = f"{schema_name}_{table_name}"
+                sql_rows = conn.execute(text(f'SELECT COUNT(*) FROM "{flat_table}"')).scalar()
+                sample = conn.execute(text(f'SELECT * FROM "{flat_table}" LIMIT 0'))
+
+            sql_cols = [c.lower() for c in sample.keys()]
+
+        mismatches = []
+        if sql_rows != expected_rows:
+            mismatches.append(f"rows duckdb={expected_rows} vs sql={sql_rows}")
+        if sql_cols != expected_cols:
+            mismatches.append(f"cols duckdb={expected_cols} vs sql={sql_cols}")
+
+        if mismatches:
+            msg = f"⚠️ [Parity Warning] {schema_name}.{table_name} drift ({'; '.join(mismatches)})."
+            print(msg)
+            logging.warning(msg)
+    except Exception as e:
+        msg = f"⚠️ [Parity Warning] Could not verify {schema_name}.{table_name} parity: {e}"
+        print(msg)
+        logging.warning(msg)
 
 def run_structured_pipeline(
     config: dict,
@@ -338,7 +378,13 @@ def run_structured_pipeline(
     except Exception:
         pacsv.write_csv(gold_arrow, gold_csv_path)
     print(f"✔ [Gold Export] Streamed analytical dataset to CSV -> {gold_csv_path}")
-
+    gold_parquet_path = os.path.join(gold_export_dir, f"{table_name}_gold.parquet")
+    try:
+        safe_pq_path = gold_parquet_path.replace("'", "''")
+        duck_con.execute(f"COPY gold.{table_name} TO '{safe_pq_path}' (FORMAT PARQUET);")
+    except Exception:
+        pq.write_table(gold_arrow, gold_parquet_path)
+    print(f"✔ [Gold Export] Streamed typed analytical dataset to Parquet -> {gold_parquet_path}")
     # 4. Pipeline Execution Metrics & Lineage Audit
     duration = time.time() - start_time
     _record_pipeline_run(duck_con, table_name, record_count, gold_arrow.num_rows, duration, delta_path)
@@ -353,6 +399,7 @@ def run_structured_pipeline(
     print("   • Stream Engine   : Apache Arrow Zero-Copy (Zero Pandas)")
     print(f"   • Delta Lake ACID : {delta_path if delta_path else 'Bypassed'}")
     print(f"   • Gold CSV Export : {gold_csv_path}")
+    print(f"   • Gold Parquet    : {gold_parquet_path}")
     print(f"================================================================================\n")
     logging.info(f"Pipeline successfully completed for '{table_name}' in {duration:.2f} seconds.")
 
@@ -466,7 +513,7 @@ def execute_pipeline(args=None):
 
     # Interactive Master Menu (Default)
     while True:
-        storage_mode = "DuckDB + PostgreSQL" if active_engine else "DuckDB OLAP Only"
+        storage_mode = "DuckDB + Database" if active_engine else "DuckDB OLAP Only"
         console.print("[bold cyan]▶ Starting Medallion Pipeline...[/bold cyan]")
         print("\n================================================================================")
         print(f"              DATA ENGINE - MASTER ORCHESTRATOR [{storage_mode}]")

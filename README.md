@@ -14,10 +14,10 @@ At its core, this project solves a high-friction problem in data science and dat
 ### Key Capabilities (v0.2)
 - **Zero-Pandas Core Engine (DuckDB C++ + Apache Arrow Zero-Copy):** All ingestion, DQ deduplication, imputation, schema normalization, SQL AI transforms, Delta Lake writes, and Gold CSV exports execute on Arrow memory buffers and DuckDB's vectorized C++ engine.
 - **Medallion Data Architecture (`bronze` ➔ `silver` ➔ `gold`):**
-  - **Bronze Layer (Immutable Raw Landing & Reject Capture):** Multi-format imports (`.csv`, `.json`, `.parquet`, `.xlsx`) and live OpenEdge REST streams persisted to DuckDB + PostgreSQL. CSV parse errors (`store_rejects=True`) are captured in `Data/quarantine/` rather than silently dropped.
+  - **Bronze Layer (Immutable Raw Landing & Reject Capture):** Multi-format imports (`.csv`, `.json`, `.parquet`, `.xlsx`) and live OpenEdge REST streams persisted to DuckDB + external SQL staging (`PostgreSQL`, `MySQL`, or `SQL Server`). CSV parse errors (`store_rejects=True`) are captured in `Data/quarantine/` rather than silently dropped.
   - **Bronze DQ Gate & Dead-Letter Quarantine:** O(1) Arrow bitmap null profiling, empty-row and duplicate detection (supporting config-driven `primary_key`), declarative YAML `imputation` rules, and auditable quarantine artifacts.
   - **Silver Layer (Standardization & AI Gate):** Deterministic SQL-safe column normalization and deduplication, plus an interactive local Ollama SQL gate guarded by a multi-statement/immutability Safety Shield and automated compiler self-healing.
-  - **Gold Layer (ACID Delta Lake & Exports):** Materializes analytical tables into DuckDB `gold.*`, PostgreSQL staging, ACID versioned Delta Lake tables (`Data/delta_lake/gold/`) with time-travel inspection, and streaming CSV exports (`Data/gold/`).
+  - **Gold Layer (ACID Delta Lake & Exports):** Materializes analytical tables into DuckDB `gold.*`, external SQL staging, ACID versioned Delta Lake tables (`Data/delta_lake/gold/`) with time-travel inspection, and streaming CSV exports (`Data/gold/`).
 - **Incremental Batch Processing & Lineage (`--batch --all`):** SHA-256 checksum watermarking in `bronze._ingestion_manifest` skips unchanged files automatically while logging every run in `gold._pipeline_runs`.
 - **Dual-LLM Local AI Strategy (via Ollama):**
   - **Gemma / Llama:** Deterministic SQL transformations with `TRY_CAST` guardrails and compiler-trace self-healing retries at the Silver gate.
@@ -50,7 +50,7 @@ You can view the full video walkthroughs for this data engine project here:
          ▼
 ┌─────────────────────────────────────────────────────────────────┐
 │                  DUAL-ENGINE PERSISTENCE LAYER                  │
-│             (DuckDB OLAP + PostgreSQL Staging Sync)             │
+│             (DuckDB OLAP + External SQL Staging Sync)           │
 │                                                                 │
 │   ┌────────────────┐     ┌────────────────┐     ┌───────────┐   │
 │   │  BRONZE SCHEMA │ ──► │  SILVER SCHEMA │ ──► │GOLD SCHEMA│   │
@@ -78,11 +78,11 @@ You can view the full video walkthroughs for this data engine project here:
 ```text
 Data Factory/
 ├── config/
-│   └── pipeline.yaml              # Declarative paths, engine flags, AI limits, dataset rules
+│   └── pipeline.yaml              # Declarative paths, local_db URI, AI limits, dataset rules
 ├── src/
 │   ├── core/
 │   │   ├── config.py              # YAML loader with path resolution & safe defaults
-│   │   └── database.py            # DuckDB zero-copy + bounded-batch PostgreSQL sync
+│   │   └── database.py            # DuckDB zero-copy + bounded-batch SQL staging sync
 │   ├── ingestion/
 │   │   ├── readers.py             # DuckDB C++ & openpyxl readers, identifier sanitizer, rejects
 │   │   └── openedge.py            # Progress OpenEdge PASOE REST connector
@@ -109,14 +109,14 @@ Data Factory/
 - **Git**
 - **Python 3.10+**
 - **Ollama** installed locally with desired models pulled (e.g., `ollama pull gemma4:e4b`).
-- **Docker & Docker Compose** (optional, for containerized PostgreSQL staging infrastructure).
+- **Docker & Docker Compose** (optional, for containerized external SQL staging infrastructure).
 
 ### 🚀 Quick Start (1-Command Workflow)
 
 If you have `make` installed on your machine, you can run:
 
 ```bash
-make setup   # Install dependencies & start PostgreSQL container
+make setup   # Install dependencies & start local DB container (if configured)
 make mock    # Start the Progress OpenEdge mock server
 make run     # Launch the Master Orchestrator Pipeline (Interactive)
 make batch   # Run the Master Orchestrator in Headless Batch Mode
@@ -137,7 +137,7 @@ python src/reset.py --layer gold                                   # Reset only 
 ```
 
 ### Interactive Silver Modes & Direct DuckDB SQL Shell
-At the Silver gate (or via Master Menu option `[4] Direct DuckDB SQL Console`), you can work **with or without Ollama and PostgreSQL**:
+At the Silver gate (or via Master Menu option `[4] Direct DuckDB SQL Console`), you can work **with or without Ollama and an external database**:
 - **Ollama AI Chat:** Includes column distinct-value hints (preserving exact tokens like `'UNKNOWN'` / `'ERROR'`), automatic 15-row previews after SQL mutations, self-healing retries, and `done` / `.done` exit.
 - **Direct DuckDB SQL Shell (Zero LLM / Zero External DB):** Supports multi-line queries ending with `;`, `--` comments, Bronze immutability protection, and quick Silver shortcuts:
   - `.preview` — preview top 15 rows
@@ -146,7 +146,7 @@ At the Silver gate (or via Master Menu option `[4] Direct DuckDB SQL Console`), 
   - `.clean` — trim strings and nullify `'ERROR'`, `'UNKNOWN'`, `'N/A'`, `''` across text columns
   - `.dedup [col]` — deduplicate by primary key (or full row)
   - `.done` — exit back to Silver review / Gold promotion
-- **Storage Mode Toggle (`[5]` on Master Menu):** Switch dynamically between `DuckDB + External SQL` and `DuckDB OLAP Only`.
+- **Storage Mode Toggle (`[5]` on Master Menu):** Switch dynamically between `DuckDB + Database` and `DuckDB OLAP Only`.
 
 ### Step-by-Step Terminal Setup (macOS / Linux)
 
@@ -163,7 +163,7 @@ At the Silver gate (or via Master Menu option `[4] Direct DuckDB SQL Console`), 
    ```
 3. **Start optional services:**
    ```bash
-   docker-compose up -d       # Optional PostgreSQL staging
+   docker-compose up -d       # Optional external SQL staging container
    ollama serve               # Optional local LLM service
    ```
 4. **Verify installation & run:**
@@ -172,7 +172,7 @@ At the Silver gate (or via Master Menu option `[4] Direct DuckDB SQL Console`), 
    make run
    ```
 
-> **Note:** PostgreSQL and Ollama are both optional. If PostgreSQL is offline, the engine runs natively on DuckDB (`data_engine.duckdb`). If Ollama is offline, the AI transformation gate is safely skipped.
+> **Note:** External SQL staging (`PostgreSQL`, `MySQL`, `SQL Server`) and Ollama are both optional. If the configured `local_db` is offline, the engine runs natively on DuckDB (`data_engine.duckdb`). If Ollama is offline, the AI transformation gate is safely skipped.
 
 ### For Windows (PowerShell / Command Prompt)
 
@@ -201,12 +201,12 @@ python -u src/pipeline.py
   - Null profiling reads Arrow validity bitmaps in $O(1)$ without scanning cells.
   - Empty-row detection, `primary_key` deduplication, and YAML `imputation` run inside DuckDB SQL (`ROW_NUMBER() OVER (...)`, `COALESCE`).
   - Gold CSV exports stream straight from C++ via `COPY gold.<table> TO ... (HEADER, DELIMITER ',')`.
-  - PostgreSQL synchronization streams Arrow RecordBatches in bounded 10,000-row chunks via SQLAlchemy instead of loading whole tables into Python memory.
+  - External SQL staging synchronization streams Arrow RecordBatches in bounded 10,000-row chunks via SQLAlchemy instead of loading whole tables into Python memory.
 - **The Why:** Memory stays flat and predictable on consumer hardware while maintaining C++ throughput — eliminating the exact bottleneck that kills Pandas ETL scripts in production.
 
 ### 2. Why CLI-First Over a Custom Web GUI
 - **The Problem:** Building and maintaining a custom web GUI introduces frontend build chains, backend server state, CORS/auth boilerplate, and slower iteration cycles for something meant to run at terminal speed.
-- **The Solution:** Keep the engine 100% CLI-driven (`make run`, `make batch`, `make test`, `make reset`) with Rich terminal formatting and bounded previews (`tabulate` over 15-row Arrow slices). When visual table exploration is helpful, practitioners already have native DuckDB UI (`duckdb -ui data_engine.duckdb`), IDE database explorers (PostgreSQL), or downstream BI tools connected directly to Gold artifacts.
+- **The Solution:** Keep the engine 100% CLI-driven (`make run`, `make batch`, `make test`, `make reset`) with Rich terminal formatting and bounded previews (`tabulate` over 15-row Arrow slices). When visual table exploration is helpful, practitioners already have native DuckDB UI (`duckdb -ui data_engine.duckdb`), IDE database explorers (DBeaver, pgAdmin, MySQL Workbench), or downstream BI tools connected directly to Gold artifacts.
 - **The Why:** Maximum execution speed, zero UI maintenance overhead, and clean decoupling between the data engine and downstream consumers.
 
 ### 3. Why Fail-Fast Resolution, Reject Capture & Hardened SQL Guardrails
@@ -224,7 +224,19 @@ python -u src/pipeline.py
 
 ### 5. Configuration-Driven, Multi-Dialect Connections & Fault-Tolerant Degradation
 - **Configuration Matrix (`config/pipeline.yaml`):**
-  - **External SQL Staging (`targets.database.connection_uri` or `targets.local_postgres.connection_uri`):** Supports PostgreSQL (`psycopg2-binary`), MySQL (`mysql-connector-python`), and Microsoft SQL Server (`pymssql` or `pyodbc`). Startup probes verify schema `CREATE` privileges and emit clear remediation SQL if restricted.
+  - **External SQL Staging (`targets.local_db.connection_uri`, with backward-compatible fallback to `targets.local_postgres.connection_uri`):** Supports PostgreSQL (`psycopg2-binary`), MySQL (`mysql-connector-python`), and Microsoft SQL Server (`pymssql` or `pyodbc`). Startup probes verify schema `CREATE` privileges and emit clear remediation SQL if restricted.
   - **OpenEdge Endpoint (`sources.openedge.base_url`):** Configurable REST endpoint for live PASOE streams.
   - **Pipeline Rules:** Paths (`raw`, `quarantine`, `gold`, `delta`), `duckdb_path`, `auto_sniff_sample_size`, `ai_gate` retries/timeouts, and per-dataset `primary_key`, `deduplicate`, `drop_empty`, and `imputation` rules live in YAML, not hardcoded in Python.
 - **Graceful Degradation (Embedded DuckDB Mode):** If no external database or Ollama service is reachable (ideal for students and local edge runs), the engine operates 100% natively on embedded DuckDB (`data_engine.duckdb`) with structured logging in `pipeline_execution.log`.
+
+### 6. Backend Compatibility & Permissions Matrix
+
+| Backend | Status | Schema / Table Mapping | Driver (`requirements.txt`) | Notes |
+| --- | --- | --- | --- | --- |
+| **DuckDB** | Live-verified | `bronze.*`, `silver.*`, `gold.*` | `duckdb` | Primary embedded OLAP engine; works offline (`--duckdb-only`) |
+| **PostgreSQL** | Live-verified | `bronze.*`, `silver.*`, `gold.*` | `psycopg2-binary` | Startup auto-provisions schemas and attempts `silver`/`gold` ownership transfer |
+| **MySQL** | Live-verified (local) | `<layer>_<table>` | `mysql-connector-python` | Verified against local `staging_db` with full Bronze/Silver/Gold parity |
+| **SQLite** | Unit-tested | `<layer>_<table>` | `SQLAlchemy` (built-in) | Flat prefixed tables (no nested schemas); verified in `tests/test_engine.py` |
+| **SQL Server (`mssql`)** | Dialect-handled | `[bronze]`, `[silver]`, `[gold]` | `pymssql` (or `pyodbc`) | Routing implemented; not yet live-verified in CI/staging |
+
+> **One-time PostgreSQL privilege repair:** If a non-superuser role still reports missing `CREATE` privileges on `silver` or `gold` at startup, run `ALTER SCHEMA silver OWNER TO <engine_user>; ALTER SCHEMA gold OWNER TO <engine_user>;` as a Postgres superuser, or run with `--duckdb-only`.
