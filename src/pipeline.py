@@ -238,7 +238,7 @@ def run_structured_pipeline(
                     action = input(
                         f"\n[SILVER GATE - Model: {selected_mode}] Press [Enter] for AI Chat, 'duckdb' for manual SQL, 'inspect' to preview, or 'done' to finish: "
                     ).strip().lower()
-                    if action == "done":
+                    if action in ("done", ".done", "finish", "exit", "quit", "q"):
                         break
                     elif action in ("duckdb", "duck", "sql"):
                         run_duckdb_sql_shell(duck_con, engine=engine, table_name=table_name, schema="silver")
