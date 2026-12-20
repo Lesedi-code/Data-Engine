@@ -32,6 +32,7 @@ from src.transformations.ai_gate import (
     ask_model_with_sql,
     check_ollama_service,
     format_arrow_preview,
+    run_duckdb_sql_shell,
     select_llm_model,
 )
 
@@ -135,7 +136,7 @@ def run_structured_pipeline(
 ):
     """
     Executes the Medallion Engine workflow (Zero Pandas):
-    Bronze (Streaming Ingest) ➔ DQ Audit & DLQ ➔ Silver (Standardization & AI Gate) ➔ Gold (ACID Delta Lake & CSV).
+    Bronze (Streaming Ingest) ➔ DQ Audit & DLQ ➔ Silver (Standardization & AI/DuckDB Gate) ➔ Gold (ACID Delta Lake & CSV).
     Operates with Apache Arrow Zero-Copy & DuckDB Vectorized Execution across all storage tiers.
     """
     start_time = time.time()
@@ -182,7 +183,12 @@ def run_structured_pipeline(
             row_count = duck_con.execute(f"SELECT COUNT(*) FROM bronze.{table_name}").fetchone()[0]
             print(f"   • Target Table   : bronze.{table_name}")
             print(f"   • Total Rows     : {row_count:,}")
-            print(f"   • Storage Status : Persisted in DuckDB and synchronized with PostgreSQL staging.")
+            storage_msg = (
+                "Persisted in DuckDB and synchronized with PostgreSQL staging."
+                if engine
+                else "Persisted in DuckDB OLAP (PostgreSQL disabled)."
+            )
+            print(f"   • Storage Status : {storage_msg}")
         except Exception:
             print("   • Notice: Table metadata retrieved successfully.")
 
@@ -205,17 +211,18 @@ def run_structured_pipeline(
             print("✔ Proceeding to Silver layer standardization...")
             break
 
-    # 2. Silver Tier Transformation & Interactive Approval Gate Loop
+    # 2. Initialize Silver Tier ONCE before interactive refinement loop (so 'r' never overwrites edits!)
+    print(f"--------------------------------------------------------------------------------")
+    print(f" 🛠️ [SILVER LAYER] Standardizing schema and types into 'silver.{table_name}'...")
+    print(f"--------------------------------------------------------------------------------")
+
+    clean_col_names = normalize_column_names(cleaned_arrow.column_names)
+    silver_arrow = cleaned_arrow.rename_columns(clean_col_names)
+    persist_data(silver_arrow, table_name, "silver", engine, duck_con, if_exists="replace")
+    print(f"✔ Silver tier materialized for '{table_name}' ({silver_arrow.num_rows:,} rows).")
+
+    # Silver Transformation & Approval Gate Loop
     while True:
-        print(f"--------------------------------------------------------------------------------")
-        print(f" 🛠️ [SILVER LAYER] Standardizing schema and types into 'silver.{table_name}'...")
-        print(f"--------------------------------------------------------------------------------")
-
-        clean_col_names = normalize_column_names(cleaned_arrow.column_names)
-        silver_arrow = cleaned_arrow.rename_columns(clean_col_names)
-        persist_data(silver_arrow, table_name, "silver", engine, duck_con, if_exists="replace")
-        print(f"✔ Silver tier materialized for '{table_name}' ({silver_arrow.num_rows:,} rows).")
-
         if batch_mode:
             active_model = selected_model if (selected_model and selected_model.lower() not in ["none", "skip"]) else None
             if active_model:
@@ -223,14 +230,18 @@ def run_structured_pipeline(
             else:
                 print("ℹ️ [Batch Mode] AI Gate bypassed. Proceeding to Gold promotion.")
         else:
-            active_model = select_llm_model(available_models)
-            if active_model:
+            selected_mode = select_llm_model(available_models)
+            if selected_mode == "__DUCKDB_SQL__":
+                run_duckdb_sql_shell(duck_con, engine=engine, table_name=table_name, schema="silver")
+            elif selected_mode:
                 while True:
                     action = input(
-                        f"\n[SILVER GATE - Model: {active_model}] Press [Enter] to start AI Chat, type 'inspect' to preview table, or type 'done' to finish transformations: "
+                        f"\n[SILVER GATE - Model: {selected_mode}] Press [Enter] for AI Chat, 'duckdb' for manual SQL, 'inspect' to preview, or 'done' to finish: "
                     ).strip().lower()
                     if action == "done":
                         break
+                    elif action in ("duckdb", "duck", "sql"):
+                        run_duckdb_sql_shell(duck_con, engine=engine, table_name=table_name, schema="silver")
                     elif action == "inspect":
                         try:
                             row_count = duck_con.execute(f"SELECT COUNT(*) FROM silver.{table_name}").fetchone()[0]
@@ -248,12 +259,12 @@ def run_structured_pipeline(
                             engine,
                             table_name,
                             schema="silver",
-                            model=active_model,
+                            model=selected_mode,
                             max_retries=max_retries,
                             timeout_seconds=timeout_seconds,
                         )
             else:
-                print("ℹ️ AI Gate bypassed. Proceeding directly to Silver Inspection & Approval.")
+                print("ℹ️ Skipping additional Silver transformations. Proceeding to Silver Review.")
 
         print(f"\n================================================================================")
         print(f" 🛡️ [SILVER INSPECTION & APPROVAL GATE] Table: 'silver.{table_name}'")
@@ -262,7 +273,12 @@ def run_structured_pipeline(
             row_count = duck_con.execute(f"SELECT COUNT(*) FROM silver.{table_name}").fetchone()[0]
             print(f"   • Target Table   : silver.{table_name}")
             print(f"   • Total Rows     : {row_count:,}")
-            print(f"   • Storage Status : Persisted in DuckDB and synchronized with PostgreSQL staging.")
+            storage_msg = (
+                "Persisted in DuckDB and synchronized with PostgreSQL staging."
+                if engine
+                else "Persisted in DuckDB OLAP (PostgreSQL disabled)."
+            )
+            print(f"   • Storage Status : {storage_msg}")
         except Exception:
             print("   • Notice: Table metadata retrieved successfully.")
 
@@ -272,19 +288,25 @@ def run_structured_pipeline(
 
         while True:
             approval = input(
-                "\nDo you approve these changes and wish to promote to Gold? [y = Approve & Promote, r = Return to AI Chat, n = Cancel & Return to Menu]: "
+                "\nDo you approve these changes and wish to promote to Gold? [y = Approve & Promote, i = Inspect, r = Return to Transformations, n = Cancel]: "
             ).strip().lower()
             if approval == "y":
                 print("✔ Changes approved! Proceeding to Gold tier promotion.")
                 break
+            elif approval == "i":
+                try:
+                    preview_arrow = duck_con.execute(f"SELECT * FROM silver.{table_name} LIMIT 15").to_arrow_table()
+                    print(f"\n📊 Silver Preview (First 15 rows):\n{format_arrow_preview(preview_arrow, max_rows=15)}\n")
+                except Exception as e:
+                    print(f"❌ Error loading preview: {e}")
             elif approval == "r":
-                print("Returning to Silver AI Chat loop for further adjustments...")
+                print("Returning to Silver Transformation Gate (all edits preserved)...")
                 break
             elif approval == "n":
                 print("Pipeline promotion cancelled by user. Returning to Master Orchestrator menu.")
                 return
             else:
-                print("⚠️ Invalid input. Please enter 'y' (approve), 'r' (return to chat), or 'n' (cancel).")
+                print("⚠️ Invalid input. Please enter 'y' (approve), 'i' (inspect), 'r' (return), or 'n' (cancel).")
 
         if approval == "y":
             break
@@ -307,7 +329,6 @@ def run_structured_pipeline(
     delta_root = dirs.get("delta") or "Data/delta_lake"
     delta_path = persist_delta_lake(gold_arrow, table_name, layer="gold", base_dir=delta_root, mode="overwrite")
 
-    # Native DuckDB C++ streaming CSV export (fallback to PyArrow CSV writer)
     gold_export_dir = dirs.get("gold") or "Data/gold"
     os.makedirs(gold_export_dir, exist_ok=True)
     gold_csv_path = os.path.join(gold_export_dir, f"{table_name}_gold.csv")
@@ -322,12 +343,13 @@ def run_structured_pipeline(
     duration = time.time() - start_time
     _record_pipeline_run(duck_con, table_name, record_count, gold_arrow.num_rows, duration, delta_path)
 
+    sql_engine_label = "DuckDB OLAP + PostgreSQL Staging" if engine else "DuckDB OLAP Only (PostgreSQL Disabled)"
     print(f"\n================================================================================")
     print(" ⏱️ [PIPELINE TELEMETRY METRICS]")
     print(f"   • Target Dataset  : {table_name}")
     print(f"   • Total Processed : {gold_arrow.num_rows:,} records ({gold_arrow.num_columns} features)")
     print(f"   • Execution Time  : {duration:.2f} seconds")
-    print("   • SQL Engines     : DuckDB OLAP + PostgreSQL Staging")
+    print(f"   • SQL Engines     : {sql_engine_label}")
     print("   • Stream Engine   : Apache Arrow Zero-Copy (Zero Pandas)")
     print(f"   • Delta Lake ACID : {delta_path if delta_path else 'Bypassed'}")
     print(f"   • Gold CSV Export : {gold_csv_path}")
@@ -391,8 +413,11 @@ def execute_pipeline(args=None):
     available_models = check_ollama_service()
     config = load_config("config/pipeline.yaml")
     duckdb_path = config.get("engine", {}).get("duckdb_path", "data_engine.duckdb")
-    engine = get_db_engine(config)
     duck_con = get_duckdb_connection(duckdb_path)
+
+    duckdb_only = bool(args and getattr(args, "duckdb_only", False))
+    pg_engine = None if duckdb_only else get_db_engine(config)
+    active_engine = pg_engine
 
     if args and getattr(args, "inspect_delta", False):
         explore_delta_lake_history(config)
@@ -401,11 +426,11 @@ def execute_pipeline(args=None):
     if args and getattr(args, "batch", False):
         console.print("[bold cyan]▶ Starting Medallion Pipeline in Headless / Batch Mode...[/bold cyan]")
         if getattr(args, "source", "local") == "openedge":
-            oe_arrow, t_name = ingest_from_openedge_api(config, getattr(args, "table", "inventory"), engine, duck_con)
+            oe_arrow, t_name = ingest_from_openedge_api(config, getattr(args, "table", "inventory"), active_engine, duck_con)
             if oe_arrow.num_rows > 0:
                 run_structured_pipeline(
                     config,
-                    engine,
+                    active_engine,
                     duck_con,
                     available_models,
                     raw_df=oe_arrow,
@@ -417,7 +442,7 @@ def execute_pipeline(args=None):
         elif getattr(args, "all", False):
             summary = run_batch_all_datasets(
                 config,
-                engine,
+                active_engine,
                 duck_con,
                 available_models,
                 selected_model=getattr(args, "model", None),
@@ -428,7 +453,7 @@ def execute_pipeline(args=None):
         else:
             run_structured_pipeline(
                 config,
-                engine,
+                active_engine,
                 duck_con,
                 available_models,
                 batch_mode=True,
@@ -441,38 +466,55 @@ def execute_pipeline(args=None):
 
     # Interactive Master Menu (Default)
     while True:
+        storage_mode = "DuckDB + PostgreSQL" if active_engine else "DuckDB OLAP Only"
         console.print("[bold cyan]▶ Starting Medallion Pipeline...[/bold cyan]")
         print("\n================================================================================")
-        print("                      DATA ENGINE - MASTER ORCHESTRATOR                         ")
+        print(f"              DATA ENGINE - MASTER ORCHESTRATOR [{storage_mode}]")
         print("================================================================================")
         print("   [1] 📂 Local Raw Files (CSV, Parquet, JSON, Excel from Structured_dataset)")
         print("   [2] 🚀 Progress OpenEdge PASOE REST API (Live Enterprise Stream)")
         print("   [3] ⏳ Delta Lake Time-Travel & Audit History Explorer")
-        print("   [4] 🚪 Exit Pipeline")
+        print("   [4] 🦆 Direct DuckDB SQL Console (Query & Transform without Postgres/LLM)")
+        print("   [5] 🔌 Toggle Storage Mode (Switch DuckDB-Only vs DuckDB + PostgreSQL)")
+        print("   [6] 🚪 Exit Pipeline")
         print("================================================================================")
 
-        choice = input("\nSelect pipeline option [1-4]: ").strip()
+        choice = input("\nSelect pipeline option [1-6]: ").strip()
 
         if choice == "1":
             try:
-                run_structured_pipeline(config, engine, duck_con, available_models)
+                run_structured_pipeline(config, active_engine, duck_con, available_models)
             except Exception as e:
                 print(f"❌ Pipeline error: {e}")
         elif choice == "2":
             target = input("Enter OpenEdge table endpoint (e.g., inventory): ").strip().lower()
             if target:
-                oe_arrow, t_name = ingest_from_openedge_api(config, target, engine, duck_con)
+                oe_arrow, t_name = ingest_from_openedge_api(config, target, active_engine, duck_con)
                 if oe_arrow.num_rows > 0:
-                    run_structured_pipeline(config, engine, duck_con, available_models, raw_df=oe_arrow, table_name=t_name)
+                    run_structured_pipeline(config, active_engine, duck_con, available_models, raw_df=oe_arrow, table_name=t_name)
         elif choice == "3":
             explore_delta_lake_history(config)
         elif choice == "4":
+            run_duckdb_sql_shell(duck_con, engine=active_engine)
+        elif choice == "5":
+            if active_engine is not None:
+                active_engine = None
+                print("✔ Switched to DuckDB OLAP Only mode (PostgreSQL sync disabled for this session).")
+            else:
+                if pg_engine is None:
+                    pg_engine = get_db_engine(config)
+                if pg_engine is not None:
+                    active_engine = pg_engine
+                    print("✔ Switched to Dual-Engine mode (DuckDB + PostgreSQL).")
+                else:
+                    print("⚠️ PostgreSQL is unreachable; remaining in DuckDB OLAP Only mode.")
+        elif choice == "6":
             console.print("[bold bright_green]✔ Pipeline complete.[/bold bright_green]")
             print("Shutting down Data Engine. Goodbye!")
             logging.info("Pipeline terminated normally by user.")
             sys.exit(0)
         else:
-            print("Invalid selection. Please choose between 1 and 4.")
+            print("Invalid selection. Please choose between 1 and 6.")
 
 
 if __name__ == "__main__":
@@ -480,6 +522,7 @@ if __name__ == "__main__":
     parser.add_argument("--batch", "--headless", dest="batch", action="store_true", help="Run pipeline headlessly without interactive terminal prompts")
     parser.add_argument("--all", action="store_true", help="Process all discovered datasets incrementally in batch mode")
     parser.add_argument("--force", action="store_true", help="Re-process unchanged datasets even if SHA-256 matches manifest")
+    parser.add_argument("--duckdb-only", action="store_true", help="Run exclusively on DuckDB OLAP without PostgreSQL synchronization")
     parser.add_argument("--dataset", "-d", type=str, default=None, help="Target dataset name or file name (e.g., dirty_cafe_sales.csv)")
     parser.add_argument("--source", "-s", type=str, choices=["local", "openedge"], default="local", help="Data source: local files or live OpenEdge API stream")
     parser.add_argument("--table", "-t", type=str, default="inventory", help="Target table/endpoint name when using OpenEdge source")

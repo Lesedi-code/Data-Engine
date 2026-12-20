@@ -50,7 +50,7 @@ def _arrow_type_to_sqlalchemy(arrow_type: pa.DataType):
     return Text
 
 
-def _write_arrow_to_postgres(
+def _write_arrow_to_sql(
     arrow_table: pa.Table,
     table_name: str,
     schema_name: str,
@@ -58,33 +58,50 @@ def _write_arrow_to_postgres(
     if_exists: str = "replace",
     batch_size: int = 10000,
 ):
-    """Stream a PyArrow Table into PostgreSQL in bounded batches with zero Pandas overhead."""
-    metadata = MetaData(schema=schema_name)
+    """Stream a PyArrow Table into any SQLAlchemy SQL database in bounded batches (zero Pandas)."""
+    dialect = engine.dialect.name
+    supports_schemas = dialect in ("postgresql", "mssql")
+    target_schema = schema_name if supports_schemas else None
+    target_table = table_name if supports_schemas else f"{schema_name}_{table_name}"
+
+    metadata = MetaData(schema=target_schema)
     columns = [
         Column(field.name, _arrow_type_to_sqlalchemy(field.type), nullable=True)
         for field in arrow_table.schema
     ]
-    sa_table = Table(table_name, metadata, *columns)
+    sa_table = Table(target_table, metadata, *columns)
 
     with engine.begin() as conn:
-        conn.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{schema_name}"'))
-        if if_exists == "replace":
-            conn.execute(text(f'DROP TABLE IF EXISTS "{schema_name}"."{table_name}" CASCADE'))
-            sa_table.create(conn)
+        if dialect == "postgresql":
+            conn.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{schema_name}"'))
+            if if_exists == "replace":
+                conn.execute(text(f'DROP TABLE IF EXISTS "{schema_name}"."{target_table}" CASCADE'))
+                sa_table.create(conn)
+            else:
+                sa_table.create(conn, checkfirst=True)
         else:
-            sa_table.create(conn, checkfirst=True)
+            if if_exists == "replace":
+                sa_table.drop(conn, checkfirst=True)
+                sa_table.create(conn)
+            else:
+                sa_table.create(conn, checkfirst=True)
 
         if arrow_table.num_rows > 0:
             for batch in arrow_table.to_batches(max_chunksize=batch_size):
                 conn.execute(sa_table.insert(), batch.to_pylist())
 
 
+# Backward-compatible alias
+_write_arrow_to_postgres = _write_arrow_to_sql
+
+
 def get_db_engine(config: dict):
-    """Establishes fault-tolerant connection to PostgreSQL staging database with graceful fallback."""
+    """Establishes fault-tolerant connection to PostgreSQL, MySQL, or SQL Server with DuckDB fallback."""
+    targets = config.get("targets", {})
     uri = (
-        config.get("targets", {})
-        .get("local_postgres", {})
-        .get("connection_uri", "postgresql://engine_user:engine_password_123@localhost:5432/staging_db")
+        targets.get("database", {}).get("connection_uri")
+        or targets.get("local_postgres", {}).get("connection_uri")
+        or "postgresql://engine_user:engine_password_123@localhost:5432/staging_db"
     )
 
     if "postgres_db:5432" in uri and not os.path.exists("/.dockerenv"):
@@ -92,28 +109,59 @@ def get_db_engine(config: dict):
 
     try:
         url_obj = make_url(uri)
-        root_url = url_obj.set(database="postgres")
-        root_engine = create_engine(root_url, isolation_level="AUTOCOMMIT")
+        driver = (url_obj.drivername or "").lower()
 
-        with root_engine.connect() as conn:
-            check_db = conn.execute(
-                text("SELECT 1 FROM pg_database WHERE datname = :dbname"),
-                {"dbname": url_obj.database},
-            ).scalar()
-            if not check_db:
-                conn.execute(text(f'CREATE DATABASE "{url_obj.database}"'))
-                logging.info(f"Database '{url_obj.database}' provisioned successfully.")
+        if driver.startswith("postgresql"):
+            root_url = url_obj.set(database="postgres")
+            root_engine = create_engine(root_url, isolation_level="AUTOCOMMIT")
 
-        target_engine = create_engine(uri)
-        with target_engine.begin() as conn:
-            for schema in ["bronze", "silver", "gold"]:
-                conn.execute(text(f"CREATE SCHEMA IF NOT EXISTS {schema}"))
+            with root_engine.connect() as conn:
+                check_db = conn.execute(
+                    text("SELECT 1 FROM pg_database WHERE datname = :dbname"),
+                    {"dbname": url_obj.database},
+                ).scalar()
+                if not check_db:
+                    conn.execute(text(f'CREATE DATABASE "{url_obj.database}"'))
+                    logging.info(f"Database '{url_obj.database}' provisioned successfully.")
 
-        logging.info("PostgreSQL database schemas initialized successfully.")
+            target_engine = create_engine(uri)
+            with target_engine.begin() as conn:
+                for schema in ["bronze", "silver", "gold"]:
+                    conn.execute(text(f"CREATE SCHEMA IF NOT EXISTS {schema}"))
+                # Check schema write permissions up front so user gets one clear diagnostic
+                missing_privs = []
+                for schema in ["bronze", "silver", "gold"]:
+                    can_create = conn.execute(
+                        text("SELECT has_schema_privilege(current_user, :s, 'CREATE')"),
+                        {"s": schema},
+                    ).scalar()
+                    if not can_create:
+                        missing_privs.append(schema)
+                if missing_privs:
+                    pg_user = conn.execute(text("SELECT current_user")).scalar()
+                    grants = " ".join(f"ALTER SCHEMA {s} OWNER TO {pg_user};" for s in missing_privs)
+                    print(
+                        f"⚠️ [PostgreSQL Notice] User '{pg_user}' lacks CREATE privilege on schema(s): "
+                        f"{', '.join(missing_privs)}. Run once as Postgres superuser: {grants}"
+                    )
+        else:
+            target_engine = create_engine(uri)
+            with target_engine.begin() as conn:
+                conn.execute(text("SELECT 1"))
+                if driver.startswith("mssql"):
+                    for schema in ["bronze", "silver", "gold"]:
+                        conn.execute(
+                            text(
+                                f"IF NOT EXISTS (SELECT * FROM sys.schemas WHERE name = '{schema}') "
+                                f"EXEC('CREATE SCHEMA [{schema}]')"
+                            )
+                        )
+
+        logging.info(f"External SQL engine initialized successfully ({driver}).")
         return target_engine
 
     except Exception as e:
-        logging.warning(f"PostgreSQL not reachable ({e}). Operating via DuckDB OLAP engine.")
+        logging.warning(f"External SQL database not reachable ({e}). Operating via DuckDB OLAP engine.")
         return None
 
 
@@ -133,7 +181,7 @@ def get_duckdb_connection(db_path: str = "data_engine.duckdb"):
 def persist_data(data, table_name: str, schema_name: str, engine, duck_con, if_exists: str = "replace"):
     """
     Dual-Engine Storage Persistence (Zero Pandas):
-    Persists PyArrow buffers zero-copy into DuckDB OLAP and streams batches to PostgreSQL staging.
+    Persists PyArrow buffers zero-copy into DuckDB OLAP and streams batches to external SQL staging.
     """
     arrow_table = _to_arrow_table(data)
 
@@ -162,27 +210,41 @@ def persist_data(data, table_name: str, schema_name: str, engine, duck_con, if_e
         print(f"❌ [DuckDB Error] Failed to write {schema_name}.{table_name}: {e}", flush=True)
         logging.error(f"[DuckDB Error] Failed to write {schema_name}.{table_name}: {e}")
 
-    # 2. PostgreSQL Staging Synchronization (Bounded Arrow Batch Streaming)
+    # 2. External SQL Staging Synchronization (Bounded Arrow Batch Streaming)
     if engine:
         try:
-            _write_arrow_to_postgres(arrow_table, table_name, schema_name, engine, if_exists=if_exists)
+            _write_arrow_to_sql(arrow_table, table_name, schema_name, engine, if_exists=if_exists)
             logging.info(
-                f"[PostgreSQL] Persisted {arrow_table.num_rows:,} records into staging_db.{schema_name}.{table_name}"
+                f"[SQL Staging] Persisted {arrow_table.num_rows:,} records into {schema_name}.{table_name}"
             )
         except Exception as e:
-            logging.warning(f"[PostgreSQL Sync Warning] {e}")
+            err_msg = str(e)
+            if "InsufficientPrivilege" in err_msg or "permission denied" in err_msg.lower():
+                print(
+                    f"⚠️ [PostgreSQL Permission] No write access to schema '{schema_name}' (continuing in DuckDB).",
+                    flush=True,
+                )
+            logging.warning(f"[SQL Sync Warning] {err_msg}")
 
 
 def sync_duckdb_to_postgres(duck_con, engine, table_name: str, schema_name: str = "silver"):
-    """Reads current state from DuckDB via Arrow zero-copy and streams batches to PostgreSQL."""
+    """Reads current state from DuckDB via Arrow zero-copy and streams batches to external SQL staging."""
     if not engine:
         return
     try:
         arrow_table = duck_con.execute(f"SELECT * FROM {schema_name}.{table_name}").to_arrow_table()
-        _write_arrow_to_postgres(arrow_table, table_name, schema_name, engine, if_exists="replace")
+        _write_arrow_to_sql(arrow_table, table_name, schema_name, engine, if_exists="replace")
         print(
-            f"✔ [PostgreSQL Sync] Updated staging_db.{schema_name}.{table_name} with {arrow_table.num_rows:,} records.",
+            f"✔ [SQL Staging Sync] Updated {schema_name}.{table_name} with {arrow_table.num_rows:,} records.",
             flush=True,
         )
     except Exception as e:
-        print(f"⚠️ [PostgreSQL Sync Warning] Could not sync table to Postgres: {e}", flush=True)
+        err_msg = str(e)
+        if "InsufficientPrivilege" in err_msg or "permission denied" in err_msg.lower():
+            print(
+                f"⚠️ [PostgreSQL Sync Skipped] Permission denied on schema '{schema_name}' "
+                f"(DuckDB table '{schema_name}.{table_name}' is updated and safe).",
+                flush=True,
+            )
+        else:
+            print(f"⚠️ [SQL Sync Warning] Could not sync table: {err_msg}", flush=True)

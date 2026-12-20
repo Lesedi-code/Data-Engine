@@ -18,7 +18,8 @@ def _flatten_record(record: dict, parent_key: str = "", sep: str = "_") -> dict:
 
 def ingest_from_openedge_api(config: dict, table_name: str, engine, duck_con) -> tuple[pa.Table, str]:
     """Connects to Progress OpenEdge PASOE REST API and ingests records into Bronze tier (zero Pandas)."""
-    base_url = "http://localhost:8080/api/v1/records"
+    oe_cfg = config.get("sources", {}).get("openedge", {})
+    base_url = oe_cfg.get("base_url", "http://localhost:8080/api/v1/records")
     clean_table_name = sanitize_table_name(table_name)
     print(f"\n🚀 [OpenEdge Connector] Connecting to PASOE endpoint -> {base_url}")
 
