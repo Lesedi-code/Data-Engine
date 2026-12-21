@@ -1,5 +1,7 @@
 # Pipeline Orchestration & CLI Presentation
 rich==15.0.0
+humanize==4.17.0
+questionary
 PyYAML==6.0.3
 python-dotenv==1.2.2
 requests==2.34.2
