@@ -2,12 +2,21 @@ import argparse
 import logging
 import os
 import sys
-import time 
-from sqlalchemy import text
+import time
+
+import humanize
 import pyarrow as pa
 import pyarrow.csv as pacsv
-from rich.console import Console
 import pyarrow.parquet as pq
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+from sqlalchemy import text
+
+try:
+    import questionary
+except ImportError:  # pragma: no cover
+    questionary = None
 
 # Ensure root workspace directory is in python search path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -44,6 +53,74 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
+
+
+def _fmt_int(value) -> str:
+    try:
+        return humanize.intcomma(int(value))
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _fmt_duration(seconds: float) -> str:
+    try:
+        sec = max(0.0, float(seconds))
+        return f"{humanize.precisedelta(sec, minimum_unit='milliseconds')} ({sec:.2f}s)"
+    except (TypeError, ValueError):
+        return f"{seconds}"
+
+
+def _render_gate_panel(title: str, border_style: str, table_ref: str, row_count, storage_msg: str):
+    grid = Table.grid(padding=(0, 2))
+    grid.add_column(style="bold cyan")
+    grid.add_column()
+    grid.add_row("Target Table", table_ref)
+    grid.add_row("Total Rows", _fmt_int(row_count) if row_count is not None else "Unavailable")
+    grid.add_row("Storage Status", storage_msg)
+    console.print(Panel(grid, title=title, border_style=border_style, expand=False))
+
+
+def _is_interactive_tty() -> bool:
+    return bool(
+        questionary is not None
+        and sys.stdin is not None
+        and sys.stdout is not None
+        and sys.stdin.isatty()
+        and sys.stdout.isatty()
+    )
+
+
+def _prompt_select(message: str, choices: list[tuple[str, str]], default_value: str) -> str:
+    """Arrow-key select via questionary on a TTY, with safe input() fallback."""
+    if _is_interactive_tty():
+        try:
+            q_choices = [questionary.Choice(title=label, value=val) for label, val in choices]
+            selected = questionary.select(message, choices=q_choices, default=default_value).ask()
+            if selected is not None:
+                return str(selected)
+        except Exception as e:
+            logging.debug(f"Questionary select fallback triggered: {e}")
+
+    valid = {val.lower(): val for _, val in choices}
+    while True:
+        raw = input(f"\n{message} [{'/'.join(v for _, v in choices)}]: ").strip().lower()
+        if not raw:
+            return default_value
+        if raw in valid:
+            return valid[raw]
+        console.print(f"[yellow]Invalid selection. Choose from: {', '.join(valid.values())}[/yellow]")
+
+
+def _prompt_text(message: str, default: str = "") -> str:
+    """Text prompt via questionary on a TTY, with safe input() fallback."""
+    if _is_interactive_tty():
+        try:
+            val = questionary.text(message, default=default).ask()
+            if val is not None:
+                return val.strip()
+        except Exception as e:
+            logging.debug(f"Questionary text fallback triggered: {e}")
+    return input(f"{message}: ").strip()
 
 
 def _record_ingestion_manifest(duck_con, dataset_key: str, file_name: str, file_sha256: str, row_count: int):
@@ -123,6 +200,7 @@ def _record_pipeline_run(
     except Exception as e:
         logging.warning(f"Could not log run telemetry for {table_name}: {e}")
 
+
 def _check_gold_parity(duck_con, engine, schema_name: str, table_name: str, expected_arrow: pa.Table):
     """Non-blocking row-count and column parity check between DuckDB and external SQL staging."""
     if not engine:
@@ -153,12 +231,13 @@ def _check_gold_parity(duck_con, engine, schema_name: str, table_name: str, expe
 
         if mismatches:
             msg = f"⚠️ [Parity Warning] {schema_name}.{table_name} drift ({'; '.join(mismatches)})."
-            print(msg)
+            console.print(f"[yellow]{msg}[/yellow]")
             logging.warning(msg)
     except Exception as e:
         msg = f"⚠️ [Parity Warning] Could not verify {schema_name}.{table_name} parity: {e}"
-        print(msg)
+        console.print(f"[yellow]{msg}[/yellow]")
         logging.warning(msg)
+
 
 def run_structured_pipeline(
     config: dict,
@@ -189,7 +268,7 @@ def run_structured_pipeline(
         else:
             active_dataset = select_dataset_key(config)
             if not active_dataset:
-                print("[WARN] No files found in structured dataset directory.")
+                console.print("[yellow][WARN] No files found in structured dataset directory.[/yellow]")
                 return
             raw_arrow, table_name = load_raw_dataset(config, active_dataset, engine, duck_con)
     else:
@@ -197,99 +276,112 @@ def run_structured_pipeline(
 
     record_count = raw_arrow.num_rows
     if record_count == 0 or raw_arrow.num_columns == 0:
-        print(f"⚠️ [Pipeline Guard] Dataset '{table_name}' contains 0 records. Aborting downstream promotion.")
+        console.print(f"[yellow]⚠️ [Pipeline Guard] Dataset '{table_name}' contains 0 records. Aborting downstream promotion.[/yellow]")
         logging.warning(f"Pipeline aborted for empty dataset '{table_name}'.")
         return
 
-    print(f"\n--------------------------------------------------------------------------------")
-    print(f" 📦 [BRONZE LAYER] Active table: 'bronze.{table_name}' ({record_count:,} rows)")
-    print(f"--------------------------------------------------------------------------------")
+    console.rule(f"📦 [BRONZE LAYER] bronze.{table_name} ({_fmt_int(record_count)} rows)", style="cyan")
 
     # 1. Automated Data Quality Gate & Dead-Letter Quarantine
     cleaned_arrow = run_data_quality_assertions(raw_arrow, table_name, engine=engine, duck_con=duck_con, config=config)
     if cleaned_arrow.num_rows == 0:
-        print(f"⚠️ [Pipeline Guard] All records in '{table_name}' were quarantined. Stopping before Silver promotion.")
+        console.print(f"[yellow]⚠️ [Pipeline Guard] All records in '{table_name}' were quarantined. Stopping before Silver promotion.[/yellow]")
         logging.warning(f"All rows quarantined for '{table_name}'; stopped before Silver promotion.")
         return
 
     # Bronze Inspection & Pause Gate
     while True:
-        print(f"\n================================================================================")
-        print(f" 🔍 [BRONZE INSPECTION GATE] Table: 'bronze.{table_name}'")
-        print(f"================================================================================")
         try:
             row_count = duck_con.execute(f"SELECT COUNT(*) FROM bronze.{table_name}").fetchone()[0]
-            print(f"   • Target Table   : bronze.{table_name}")
-            print(f"   • Total Rows     : {row_count:,}")
             storage_msg = (
                 "Persisted in DuckDB and synchronized with Database staging."
                 if engine
                 else "Persisted in DuckDB OLAP (Database disabled)."
             )
-            print(f"   • Storage Status : {storage_msg}")
+            console.print()
+            _render_gate_panel(
+                f"🔍 Bronze Inspection Gate · bronze.{table_name}",
+                "yellow",
+                f"bronze.{table_name}",
+                row_count,
+                storage_msg,
+            )
         except Exception:
-            print("   • Notice: Table metadata retrieved successfully.")
+            console.print("[dim]Notice: Table metadata retrieved successfully.[/dim]")
 
         if batch_mode or auto_approve:
-            print("✔ [Batch Mode] Auto-advancing past Bronze Inspection Gate...")
+            console.print("[green]✔ [Batch Mode] Auto-advancing past Bronze Inspection Gate...[/green]")
             break
 
-        action = input("\nPress [Enter] to continue, type 'inspect' to see first 15 rows, or 'n' to return: ").strip().lower()
+        action = _prompt_select(
+            f"Bronze gate for bronze.{table_name}",
+            [
+                ("Continue to Silver", "continue"),
+                ("Inspect first 15 rows", "inspect"),
+                ("Return to Master Menu", "n"),
+            ],
+            default_value="continue",
+        )
         if action == "inspect":
             try:
                 preview_arrow = duck_con.execute(f"SELECT * FROM bronze.{table_name} LIMIT 15").to_arrow_table()
-                print(f"\n📊 Bronze Table Preview (First 15 rows):\n{format_arrow_preview(preview_arrow, max_rows=15)}\n")
+                console.print(f"\n[bold]📊 Bronze Table Preview (First 15 rows):[/bold]\n{format_arrow_preview(preview_arrow, max_rows=15)}\n")
                 continue
             except Exception as e:
-                print(f"❌ Error loading preview: {e}")
+                console.print(f"[red]❌ Error loading preview: {e}[/red]")
         elif action == "n":
-            print("Pipeline execution stopped at Bronze layer. Returning to Master Orchestrator menu.")
+            console.print("[yellow]Pipeline execution stopped at Bronze layer. Returning to Master Orchestrator menu.[/yellow]")
             return
         else:
-            print("✔ Proceeding to Silver layer standardization...")
+            console.print("[green]✔ Proceeding to Silver layer standardization...[/green]")
             break
 
     # 2. Initialize Silver Tier ONCE before interactive refinement loop (so 'r' never overwrites edits!)
-    print(f"--------------------------------------------------------------------------------")
-    print(f" 🛠️ [SILVER LAYER] Standardizing schema and types into 'silver.{table_name}'...")
-    print(f"--------------------------------------------------------------------------------")
+    console.rule(f"🛠️ [SILVER LAYER] Standardizing into silver.{table_name}", style="cyan")
 
     clean_col_names = normalize_column_names(cleaned_arrow.column_names)
     silver_arrow = cleaned_arrow.rename_columns(clean_col_names)
     persist_data(silver_arrow, table_name, "silver", engine, duck_con, if_exists="replace")
-    print(f"✔ Silver tier materialized for '{table_name}' ({silver_arrow.num_rows:,} rows).")
+    console.print(f"[green]✔ Silver tier materialized for '{table_name}' ({_fmt_int(silver_arrow.num_rows)} rows).[/green]")
 
     # Silver Transformation & Approval Gate Loop
     while True:
         if batch_mode:
             active_model = selected_model if (selected_model and selected_model.lower() not in ["none", "skip"]) else None
             if active_model:
-                print(f"ℹ️ [Batch Mode] Model '{active_model}' configured. Skipping interactive prompts.")
+                console.print(f"[cyan]ℹ️ [Batch Mode] Model '{active_model}' configured. Skipping interactive prompts.[/cyan]")
             else:
-                print("ℹ️ [Batch Mode] AI Gate bypassed. Proceeding to Gold promotion.")
+                console.print("[cyan]ℹ️ [Batch Mode] AI Gate bypassed. Proceeding to Gold promotion.[/cyan]")
         else:
             selected_mode = select_llm_model(available_models)
             if selected_mode == "__DUCKDB_SQL__":
                 run_duckdb_sql_shell(duck_con, engine=engine, table_name=table_name, schema="silver")
             elif selected_mode:
                 while True:
-                    action = input(
-                        f"\n[SILVER GATE - Model: {selected_mode}] Press [Enter] for AI Chat, 'duckdb' for manual SQL, 'inspect' to preview, or 'done' to finish: "
-                    ).strip().lower()
-                    if action in ("done", ".done", "finish", "exit", "quit", "q"):
+                    action = _prompt_select(
+                        f"Silver gate (Model: {selected_mode})",
+                        [
+                            ("AI Chat (Ollama)", "chat"),
+                            ("Direct DuckDB SQL Shell", "duckdb"),
+                            ("Inspect first 15 rows", "inspect"),
+                            ("Finish & review for Gold", "done"),
+                        ],
+                        default_value="chat",
+                    )
+                    if action == "done":
                         break
-                    elif action in ("duckdb", "duck", "sql"):
+                    elif action == "duckdb":
                         run_duckdb_sql_shell(duck_con, engine=engine, table_name=table_name, schema="silver")
                     elif action == "inspect":
                         try:
                             row_count = duck_con.execute(f"SELECT COUNT(*) FROM silver.{table_name}").fetchone()[0]
                             preview_arrow = duck_con.execute(f"SELECT * FROM silver.{table_name} LIMIT 15").to_arrow_table()
                             header_note = (
-                                f"Top 15 of {row_count:,}" if row_count > 15 else f"{row_count:,} Rows"
+                                f"Top 15 of {_fmt_int(row_count)}" if row_count > 15 else f"{_fmt_int(row_count)} Rows"
                             )
-                            print(f"\n📊 Current Silver Table Preview ({header_note}):\n{format_arrow_preview(preview_arrow, max_rows=15)}\n")
+                            console.print(f"\n[bold]📊 Current Silver Table Preview ({header_note}):[/bold]\n{format_arrow_preview(preview_arrow, max_rows=15)}\n")
                         except Exception as e:
-                            print(f"❌ Error loading preview: {e}")
+                            console.print(f"[red]❌ Error loading preview: {e}[/red]")
                     else:
                         ask_model_with_sql(
                             f"Table 'silver.{table_name}' with schema standardization complete.",
@@ -302,49 +394,56 @@ def run_structured_pipeline(
                             timeout_seconds=timeout_seconds,
                         )
             else:
-                print("ℹ️ Skipping additional Silver transformations. Proceeding to Silver Review.")
+                console.print("[cyan]ℹ️ Skipping additional Silver transformations. Proceeding to Silver Review.[/cyan]")
 
-        print(f"\n================================================================================")
-        print(f" 🛡️ [SILVER INSPECTION & APPROVAL GATE] Table: 'silver.{table_name}'")
-        print(f"================================================================================")
         try:
             row_count = duck_con.execute(f"SELECT COUNT(*) FROM silver.{table_name}").fetchone()[0]
-            print(f"   • Target Table   : silver.{table_name}")
-            print(f"   • Total Rows     : {row_count:,}")
             storage_msg = (
                 "Persisted in DuckDB and synchronized with Database staging."
                 if engine
                 else "Persisted in DuckDB OLAP (Database disabled)."
             )
-            print(f"   • Storage Status : {storage_msg}")
+            console.print()
+            _render_gate_panel(
+                f"🛡️ Silver Inspection & Approval Gate · silver.{table_name}",
+                "green",
+                f"silver.{table_name}",
+                row_count,
+                storage_msg,
+            )
         except Exception:
-            print("   • Notice: Table metadata retrieved successfully.")
+            console.print("[dim]Notice: Table metadata retrieved successfully.[/dim]")
 
         if batch_mode or auto_approve:
-            print("✔ [Batch Mode] Auto-approving Silver changes for Gold tier promotion.")
+            console.print("[green]✔ [Batch Mode] Auto-approving Silver changes for Gold tier promotion.[/green]")
             break
 
         while True:
-            approval = input(
-                "\nDo you approve these changes and wish to promote to Gold? [y = Approve & Promote, i = Inspect, r = Return to Transformations, n = Cancel]: "
-            ).strip().lower()
+            approval = _prompt_select(
+                f"Promote silver.{table_name} to Gold?",
+                [
+                    ("Approve & promote to Gold", "y"),
+                    ("Inspect first 15 rows", "i"),
+                    ("Return to transformations", "r"),
+                    ("Cancel pipeline", "n"),
+                ],
+                default_value="y",
+            )
             if approval == "y":
-                print("✔ Changes approved! Proceeding to Gold tier promotion.")
+                console.print("[green]✔ Changes approved! Proceeding to Gold tier promotion.[/green]")
                 break
             elif approval == "i":
                 try:
                     preview_arrow = duck_con.execute(f"SELECT * FROM silver.{table_name} LIMIT 15").to_arrow_table()
-                    print(f"\n📊 Silver Preview (First 15 rows):\n{format_arrow_preview(preview_arrow, max_rows=15)}\n")
+                    console.print(f"\n[bold]📊 Silver Preview (First 15 rows):[/bold]\n{format_arrow_preview(preview_arrow, max_rows=15)}\n")
                 except Exception as e:
-                    print(f"❌ Error loading preview: {e}")
+                    console.print(f"[red]❌ Error loading preview: {e}[/red]")
             elif approval == "r":
-                print("Returning to Silver Transformation Gate (all edits preserved)...")
+                console.print("[yellow]Returning to Silver Transformation Gate (all edits preserved)...[/yellow]")
                 break
             elif approval == "n":
-                print("Pipeline promotion cancelled by user. Returning to Master Orchestrator menu.")
+                console.print("[yellow]Pipeline promotion cancelled by user. Returning to Master Orchestrator menu.[/yellow]")
                 return
-            else:
-                print("⚠️ Invalid input. Please enter 'y' (approve), 'i' (inspect), 'r' (return), or 'n' (cancel).")
 
         if approval == "y":
             break
@@ -352,16 +451,14 @@ def run_structured_pipeline(
             continue
 
     # 3. Gold Tier Promotion (Zero-Copy Arrow + Streaming DuckDB Export)
-    print(f"--------------------------------------------------------------------------------")
-    print(f" 🏆 [GOLD LAYER] Materializing analytical model into 'gold.{table_name}'...")
-    print(f"--------------------------------------------------------------------------------")
+    console.rule(f"🏆 [GOLD LAYER] Materializing gold.{table_name}", style="bright_green")
     try:
         gold_arrow = duck_con.execute(f"SELECT * FROM silver.{table_name}").to_arrow_table()
     except Exception:
         gold_arrow = silver_arrow
 
     persist_data(gold_arrow, table_name, "gold", engine, duck_con, if_exists="replace")
-    print(f"✔ Gold tier materialized in SQL engines for '{table_name}' ({gold_arrow.num_rows:,} rows).")
+    console.print(f"[green]✔ Gold tier materialized in SQL engines for '{table_name}' ({_fmt_int(gold_arrow.num_rows)} rows).[/green]")
 
     dirs = config.get("directories", {})
     delta_root = dirs.get("delta") or "Data/delta_lake"
@@ -375,30 +472,36 @@ def run_structured_pipeline(
         duck_con.execute(f"COPY gold.{table_name} TO '{safe_csv_path}' (HEADER, DELIMITER ',');")
     except Exception:
         pacsv.write_csv(gold_arrow, gold_csv_path)
-    print(f"✔ [Gold Export] Streamed analytical dataset to CSV -> {gold_csv_path}")
+    console.print(f"[green]✔ [Gold Export] Streamed analytical dataset to CSV -> {gold_csv_path}[/green]")
+
     gold_parquet_path = os.path.join(gold_export_dir, f"{table_name}_gold.parquet")
     try:
         safe_pq_path = gold_parquet_path.replace("'", "''")
         duck_con.execute(f"COPY gold.{table_name} TO '{safe_pq_path}' (FORMAT PARQUET);")
     except Exception:
         pq.write_table(gold_arrow, gold_parquet_path)
-    print(f"✔ [Gold Export] Streamed typed analytical dataset to Parquet -> {gold_parquet_path}")
+    console.print(f"[green]✔ [Gold Export] Streamed typed analytical dataset to Parquet -> {gold_parquet_path}[/green]")
+
     # 4. Pipeline Execution Metrics & Lineage Audit
     duration = time.time() - start_time
     _record_pipeline_run(duck_con, table_name, record_count, gold_arrow.num_rows, duration, delta_path)
 
     sql_engine_label = "DuckDB OLAP + Database Staging" if engine else "DuckDB OLAP Only (Database Disabled)"
-    print(f"\n================================================================================")
-    print(" ⏱️ [PIPELINE TELEMETRY METRICS]")
-    print(f"   • Target Dataset  : {table_name}")
-    print(f"   • Total Processed : {gold_arrow.num_rows:,} records ({gold_arrow.num_columns} features)")
-    print(f"   • Execution Time  : {duration:.2f} seconds")
-    print(f"   • SQL Engines     : {sql_engine_label}")
-    print("   • Stream Engine   : Apache Arrow Zero-Copy (Zero Pandas)")
-    print(f"   • Delta Lake ACID : {delta_path if delta_path else 'Bypassed'}")
-    print(f"   • Gold CSV Export : {gold_csv_path}")
-    print(f"   • Gold Parquet    : {gold_parquet_path}")
-    print(f"================================================================================\n")
+    telemetry = Table(show_header=False, box=None, padding=(0, 2))
+    telemetry.add_column(style="bold cyan", no_wrap=True)
+    telemetry.add_column()
+    telemetry.add_row("Target Dataset", table_name)
+    telemetry.add_row("Total Processed", f"{_fmt_int(gold_arrow.num_rows)} records ({gold_arrow.num_columns} features)")
+    telemetry.add_row("Execution Time", _fmt_duration(duration))
+    telemetry.add_row("SQL Engines", sql_engine_label)
+    telemetry.add_row("Stream Engine", "Apache Arrow Zero-Copy (Zero Pandas)")
+    telemetry.add_row("Delta Lake ACID", delta_path if delta_path else "Bypassed")
+    telemetry.add_row("Gold CSV Export", gold_csv_path)
+    telemetry.add_row("Gold Parquet", gold_parquet_path)
+
+    console.print()
+    console.print(Panel(telemetry, title="⏱️ Pipeline Telemetry Metrics", border_style="bright_green", expand=False))
+    console.print()
     logging.info(f"Pipeline successfully completed for '{table_name}' in {duration:.2f} seconds.")
 
 
@@ -423,7 +526,7 @@ def run_batch_all_datasets(
 
         sha256 = compute_file_sha256(file_path)
         if not force and _should_skip_incremental(duck_con, key, table_name, sha256):
-            print(f"⏭️ [Incremental Skip] '{file_name}' unchanged (SHA-256 match & gold.{table_name} exists).")
+            console.print(f"[dim]⏭️ [Incremental Skip] '{file_name}' unchanged (SHA-256 match & gold.{table_name} exists).[/dim]")
             summary["skipped"].append(file_name)
             continue
 
@@ -442,13 +545,13 @@ def run_batch_all_datasets(
             _record_ingestion_manifest(duck_con, key, file_name, sha256, row_count)
             summary["processed"].append(file_name)
         except Exception as e:
-            print(f"❌ [Batch Error] Failed processing '{file_name}': {e}")
+            console.print(f"[red]❌ [Batch Error] Failed processing '{file_name}': {e}[/red]")
             logging.error(f"Batch-all failure for '{file_name}': {e}")
             summary["failed"].append(file_name)
 
-    print(
-        f"📊 [Batch Summary] Processed: {len(summary['processed'])}, "
-        f"Skipped (Unchanged): {len(summary['skipped'])}, Failed: {len(summary['failed'])}"
+    console.print(
+        f"[bold]📊 [Batch Summary][/bold] Processed: {_fmt_int(len(summary['processed']))}, "
+        f"Skipped (Unchanged): {_fmt_int(len(summary['skipped']))}, Failed: {_fmt_int(len(summary['failed']))}"
     )
     return summary
 
@@ -510,29 +613,34 @@ def execute_pipeline(args=None):
         return
 
     # Interactive Master Menu (Default)
+    menu_choices = [
+        ("[1] Local Raw Files (CSV, Parquet, JSON, Excel)", "1"),
+        ("[2] Progress OpenEdge PASOE REST API", "2"),
+        ("[3] Delta Lake Time-Travel Explorer", "3"),
+        ("[4] Direct DuckDB SQL Console", "4"),
+        ("[5] Toggle Storage Mode (DuckDB-Only vs DuckDB + Database)", "5"),
+        ("[6] Exit Pipeline", "6"),
+    ]
+    announced_startup = False
     while True:
         storage_mode = "DuckDB + Database" if active_engine else "DuckDB OLAP Only"
-        console.print("[bold cyan]▶ Starting Medallion Pipeline...[/bold cyan]")
-        print("\n================================================================================")
-        print(f"              DATA ENGINE - MASTER ORCHESTRATOR [{storage_mode}]")
-        print("================================================================================")
-        print("   [1] 📂 Local Raw Files (CSV, Parquet, JSON, Excel from Structured_dataset)")
-        print("   [2] 🚀 Progress OpenEdge PASOE REST API (Live Enterprise Stream)")
-        print("   [3] ⏳ Delta Lake Time-Travel & Audit History Explorer")
-        print("   [4] 🦆 Direct DuckDB SQL Console (Query & Transform without Database/LLM)")
-        print("   [5] 🔌 Toggle Storage Mode (Switch DuckDB-Only vs DuckDB + Database)")
-        print("   [6] 🚪 Exit Pipeline")
-        print("================================================================================")
+        if not announced_startup:
+            console.print("[bold cyan]▶ Starting Medallion Pipeline...[/bold cyan]")
+            announced_startup = True
 
-        choice = input("\nSelect pipeline option [1-6]: ").strip()
+        choice = _prompt_select(
+            f"DATA ENGINE - MASTER ORCHESTRATOR [{storage_mode}]",
+            menu_choices,
+            default_value="1",
+        )
 
         if choice == "1":
             try:
                 run_structured_pipeline(config, active_engine, duck_con, available_models)
             except Exception as e:
-                print(f"❌ Pipeline error: {e}")
+                console.print(f"[red]❌ Pipeline error: {e}[/red]")
         elif choice == "2":
-            target = input("Enter OpenEdge table endpoint (e.g., inventory): ").strip().lower()
+            target = _prompt_text("Enter OpenEdge table endpoint (e.g., inventory)").lower()
             if target:
                 oe_arrow, t_name = ingest_from_openedge_api(config, target, active_engine, duck_con)
                 if oe_arrow.num_rows > 0:
@@ -544,22 +652,20 @@ def execute_pipeline(args=None):
         elif choice == "5":
             if active_engine is not None:
                 active_engine = None
-                print("✔ Switched to DuckDB OLAP Only mode (Database sync disabled for this session).")
+                console.print("[green]✔ Switched to DuckDB OLAP Only mode (Database sync disabled for this session).[/green]")
             else:
                 if db_engine is None:
                     db_engine = get_db_engine(config)
                 if db_engine is not None:
                     active_engine = db_engine
-                    print("✔ Switched to Dual-Engine mode (DuckDB + Database).")
+                    console.print("[green]✔ Switched to Dual-Engine mode (DuckDB + Database).[/green]")
                 else:
-                    print("⚠️ Database is unreachable; remaining in DuckDB OLAP Only mode.")
+                    console.print("[yellow]⚠️ Database is unreachable; remaining in DuckDB OLAP Only mode.[/yellow]")
         elif choice == "6":
             console.print("[bold bright_green]✔ Pipeline complete.[/bold bright_green]")
-            print("Shutting down Data Engine. Goodbye!")
+            console.print("[dim]Shutting down Data Engine. Goodbye![/dim]")
             logging.info("Pipeline terminated normally by user.")
             sys.exit(0)
-        else:
-            print("Invalid selection. Please choose between 1 and 6.")
 
 
 if __name__ == "__main__":

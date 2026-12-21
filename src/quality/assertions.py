@@ -2,15 +2,28 @@ import logging
 import os
 import re
 import duckdb
+import humanize
 import pyarrow as pa
 import pyarrow.csv as pacsv
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
 
 from src.core.database import _to_arrow_table, persist_data
+
+console = Console()
 
 
 def _quote_ident(name: str) -> str:
     """Double-quote a SQL identifier safely for DuckDB."""
     return '"' + str(name).replace('"', '""') + '"'
+
+
+def _fmt_int(value) -> str:
+    try:
+        return humanize.intcomma(int(value))
+    except (TypeError, ValueError):
+        return str(value)
 
 
 def run_data_quality_assertions(
@@ -23,10 +36,10 @@ def run_data_quality_assertions(
     """
     Enterprise Data Quality & Dead-Letter Quarantine Gate (Zero Pandas).
     Operates directly on PyArrow buffers and DuckDB vectorized SQL:
-    - O(1) Arrow bitmap null profiling
-    - Vectorized empty-row and duplicate detection (exact or primary-key based)
-    - Declarative YAML imputation rules (if configured)
-    - Auditable DLQ export to CSV + bronze.<table_name>_quarantine
+- O(1) Arrow bitmap null profiling
+- Vectorized empty-row and duplicate detection (exact or primary-key based)
+- Declarative YAML imputation rules (if configured)
+- Auditable DLQ export to CSV + bronze.<table_name>_quarantine
     """
     logging.info(f"Running Enterprise Data Quality Assertion Gate for '{table_name}'...")
 
@@ -38,16 +51,11 @@ def run_data_quality_assertions(
 
     # 1. Instant Arrow bitmap null profiling
     null_counts = {col_name: arrow_table[col_name].null_count for col_name in arrow_table.column_names}
-
-    print(f"\n================================================================================")
-    print(f" 🛡️ [DATA QUALITY & AUDIT GATE] Auditing '{table_name}'")
-    print(f"================================================================================")
-    print(f"   • Total Input Records    : {initial_count:,}")
-    print(f"   • Null Value Distribution:")
+    null_lines = []
     for col, count in null_counts.items():
         if count > 0:
             pct = (count / initial_count) * 100
-            print(f"     - '{col}': {count:,} nulls ({pct:.1f}%)")
+            null_lines.append(f"• '{col}': {_fmt_int(count)} nulls ({pct:.1f}%)")
             logging.warning(f"DQ Alert: Column '{col}' contains {count} null values ({pct:.1f}%).")
 
     dataset_cfg = (config or {}).get("datasets", {}).get(table_name, {})
@@ -121,6 +129,7 @@ def run_data_quality_assertions(
 
         final_count = cleaned_arrow.num_rows
         quarantine_count = quarantine_arrow.num_rows
+        quarantine_csv = None
 
         # 2. Persist Dead-Letter Queue if anomalies exist
         if quarantine_count > 0 and quarantine_enabled:
@@ -135,22 +144,21 @@ def run_data_quality_assertions(
             if duck_con is not None:
                 persist_data(quarantine_arrow, quarantine_table, "bronze", engine, duck_con, if_exists="append")
 
-            print(f"   • Quarantined Records    : {quarantine_count:,} rows diverted to dead-letter queue.")
-            print(f"   • DLQ Audit Artifact     : {quarantine_csv}")
+            quarantine_status = f"{_fmt_int(quarantine_count)} rows diverted to DLQ ({quarantine_csv})"
         elif quarantine_count > 0:
-            print(f"   • Quarantined Records    : {quarantine_count:,} filtered (DLQ persistence disabled in config).")
+            quarantine_status = f"{_fmt_int(quarantine_count)} filtered (DLQ persistence disabled in config)"
         else:
-            print(f"   • Quarantine Status      : 0 anomalies detected. All records intact.")
+            quarantine_status = "0 anomalies detected. All records intact."
 
         # 3. Apply declarative config-driven imputation rules if configured
         imputation_rules = dataset_cfg.get("imputation", {})
+        applied_cols = []
         if imputation_rules and final_count > 0:
             normalized_rules = {
                 re.sub(r"[^a-z0-9]+", "_", str(k).strip().lower()).strip("_"): v
                 for k, v in imputation_rules.items()
             }
             select_exprs = []
-            applied_cols = []
             for col in cleaned_arrow.column_names:
                 norm_col = re.sub(r"[^a-z0-9]+", "_", str(col).strip().lower()).strip("_")
                 rule_val = imputation_rules.get(col, normalized_rules.get(norm_col))
@@ -173,11 +181,35 @@ def run_data_quality_assertions(
                     ).to_arrow_table()
                 finally:
                     local_con.unregister("temp_impute_input")
-                print(f"   • Declarative Imputation : Applied to {', '.join(applied_cols)}")
                 logging.info(f"Applied config imputation rules on {table_name}: {applied_cols}")
 
-        print(f"✔ [DQ Gate Passed] Cleaned dataset ready for Silver tier ({final_count:,} rows).")
-        print(f"================================================================================\n")
+        grid = Table.grid(padding=(0, 2))
+        grid.add_column(style="bold cyan", no_wrap=True)
+        grid.add_column()
+        grid.add_row("Total Input Records", _fmt_int(initial_count))
+        grid.add_row("Null Distribution", "\n".join(null_lines) if null_lines else "None")
+        grid.add_row("Quarantine Status", quarantine_status)
+        grid.add_row(
+            "Declarative Imputation",
+            f"Applied to {', '.join(applied_cols)}" if applied_cols else "None",
+        )
+        grid.add_row(
+            "Gate Result",
+            f"[green]✔ Ready for Silver ({_fmt_int(final_count)} rows)[/green]"
+            if final_count > 0
+            else "[yellow]⚠ All rows quarantined[/yellow]",
+        )
+
+        console.print()
+        console.print(
+            Panel(
+                grid,
+                title=f"🛡️ Data Quality & Audit Gate · {table_name}",
+                border_style="cyan" if final_count > 0 else "yellow",
+                expand=False,
+            )
+        )
+        console.print()
 
         logging.info(
             f"DQ Gate completed. Initial: {initial_count}, Cleaned: {final_count}, Quarantined: {quarantine_count}"
