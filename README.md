@@ -1,10 +1,10 @@
-# Data Engine: A Configuration-Driven Local Lakehouse & ETL Pipeline (v0.4)
+# Data Engine — Local Medallion Workbench (v0.4)
 
 ## 🚀 Architectural Vision
 
-This engine is built to enforce a **strict separation of infrastructure and configuration**. Instead of hardcoding transformation logic for every new dataset, pipeline behavior is controlled by a single declarative YAML matrix (`config/pipeline.yaml`), while local credentials live strictly in `.env` (gitignored, templated by `.env.example`). This keeps execution code lean, fast, and scalable across data streams without cloud lock-in.
-
 At its core, this project solves a high-friction problem in data science and data engineering: **eliminating the 80% data wrangling tax** (null distributions, duplicate records, malformed CSV rows, schema inconsistencies, and manual deduplication) so data scientists and analytics practitioners can spend 100% of their focus on the **20% high-value modeling, predictive features, and business insights**.
+
+This engine is built to enforce a **strict separation of infrastructure and configuration**. Instead of hardcoding transformation logic for every new dataset, pipeline behavior is controlled by a single declarative YAML matrix (`config/pipeline.yaml`), while local credentials live strictly in `.env` (gitignored, templated by `.env.example`). This keeps execution code lean, fast, and scalable across data streams without cloud lock-in.
 
 ### Target Audience & Use Case
 - **Data Scientists & Analytics Practitioners:** Clean, versioned Gold data (DuckDB OLAP, Delta Lake Parquet, and CSV) ready for ML training or BI tools without mechanical data hygiene chores.
@@ -24,10 +24,6 @@ At its core, this project solves a high-friction problem in data science and dat
 - **Dual-LLM Local AI Strategy (via Ollama):**
   - **Gemma / Llama:** Deterministic SQL transformations with `TRY_CAST` guardrails and compiler-trace self-healing retries at the Silver gate.
   - **DeepSeek-R1:** Chain-of-thought RAG exploration across all Medallion schemas (`gold`, `silver`, `bronze`) via `src/agent_rag.py`.
-
-## 🎥 Project Demos & Walkthroughs
-You can view the full video walkthroughs for this data engine project here:
-- [Watch Data Engine & RAG Demo Recordings (Google Drive)](https://drive.google.com/drive/folders/1e2bHdWj3m2JS6KJWUOHKyqvh39ctSbOn)
 
 ---
 
