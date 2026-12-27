@@ -182,7 +182,7 @@ def select_dataset_key(config: dict) -> str:
         print("Invalid selection. Please try again.")
 
 
-def load_raw_dataset(config: dict, dataset_key: str, engine, duck_con) -> tuple[pa.Table, str]:
+def load_raw_dataset(config: dict, dataset_key: str, engine, duck_con, return_arrow: bool = True) -> tuple[pa.Table | None, str]:
     """
     High-Performance Out-of-Core Vectorized Ingestion Engine.
     Uses DuckDB C++ streaming readers (Parquet, CSV, JSON) and openpyxl streaming (Excel)
@@ -238,6 +238,9 @@ def load_raw_dataset(config: dict, dataset_key: str, engine, duck_con) -> tuple[
                 sync_duckdb_to_postgres(duck_con, engine, table_name, schema_name="bronze")
             except Exception as e:
                 logging.warning(f"PostgreSQL sync failed for bronze.{table_name}: {e}")
+
+        if not return_arrow:
+            return None, table_name
 
         arrow_table = duck_con.execute(f"SELECT * FROM bronze.{table_name}").to_arrow_table()
         return arrow_table, table_name

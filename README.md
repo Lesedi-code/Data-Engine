@@ -1,8 +1,8 @@
-# Data Engine: A Configuration-Driven Local Lakehouse & ETL Pipeline (v0.2)
+# Data Engine: A Configuration-Driven Local Lakehouse & ETL Pipeline (v0.4)
 
 ## 🚀 Architectural Vision
 
-This engine is built to enforce a **strict separation of infrastructure and configuration**. Instead of hardcoding transformation logic for every new dataset, pipeline behavior is controlled by a central declarative matrix (`config/pipeline.yaml`). This keeps execution code lean, fast, and scalable across data streams without cloud lock-in.
+This engine is built to enforce a **strict separation of infrastructure and configuration**. Instead of hardcoding transformation logic for every new dataset, pipeline behavior is controlled by a single declarative YAML matrix (`config/pipeline.yaml`), while local credentials live strictly in `.env` (gitignored, templated by `.env.example`). This keeps execution code lean, fast, and scalable across data streams without cloud lock-in.
 
 At its core, this project solves a high-friction problem in data science and data engineering: **eliminating the 80% data wrangling tax** (null distributions, duplicate records, malformed CSV rows, schema inconsistencies, and manual deduplication) so data scientists and analytics practitioners can spend 100% of their focus on the **20% high-value modeling, predictive features, and business insights**.
 
@@ -11,14 +11,16 @@ At its core, this project solves a high-friction problem in data science and dat
 - **Data & Analytics Engineers:** Multi-format pipelines backed by automated Data Quality (DQ) assertion gates, Dead-Letter Queues (DLQ), ACID snapshots, and dual-engine persistence.
 - **Enterprise Operations & IT:** Organizations running legacy backend systems (such as Progress OpenEdge PASOE REST APIs) that need modern, local-first extraction routes without production database locks.
 
-### Key Capabilities (v0.2)
-- **Zero-Pandas Core Engine (DuckDB C++ + Apache Arrow Zero-Copy):** All ingestion, DQ deduplication, imputation, schema normalization, SQL AI transforms, Delta Lake writes, and Gold CSV exports execute on Arrow memory buffers and DuckDB's vectorized C++ engine.
+### Key Capabilities
+- **Zero-Pandas Core Engine (DuckDB C++ + Apache Arrow Zero-Copy):** All ingestion, DQ deduplication, imputation, schema normalization, SQL AI transforms, Delta Lake writes, and Gold CSV/Parquet exports execute out-of-core on DuckDB SQL and bounded Apache Arrow `RecordBatchReader` streams (`run_duckdb_quality_assertions()`, `validate_gold_contract_duckdb()`, `fetch_record_batch()`).
+- **Polished Terminal Workbench UX (`src/core/ui.py`):** Unified macOS-dark `Rich` theme, interactive TTY-aware `Questionary` menus (with safe `input()` fallback), crisp aligned Arrow tables, and `Humanize` runtime telemetry.
 - **Medallion Data Architecture (`bronze` ➔ `silver` ➔ `gold`):**
   - **Bronze Layer (Immutable Raw Landing & Reject Capture):** Multi-format imports (`.csv`, `.json`, `.parquet`, `.xlsx`) and live OpenEdge REST streams persisted to DuckDB + external SQL staging (`PostgreSQL`, `MySQL`, or `SQL Server`). CSV parse errors (`store_rejects=True`) are captured in `Data/quarantine/` rather than silently dropped.
-  - **Bronze DQ Gate & Dead-Letter Quarantine:** O(1) Arrow bitmap null profiling, empty-row and duplicate detection (supporting config-driven `primary_key`), declarative YAML `imputation` rules, and auditable quarantine artifacts.
+  - **Bronze DQ Gate & Dead-Letter Quarantine:** O(1) Arrow bitmap null profiling, empty-row and duplicate detection (supporting config-driven `primary_key`), declarative YAML `imputation` rules, `Rich` gate panels, and auditable quarantine artifacts.
   - **Silver Layer (Standardization & AI Gate):** Deterministic SQL-safe column normalization and deduplication, plus an interactive local Ollama SQL gate guarded by a multi-statement/immutability Safety Shield and automated compiler self-healing.
-  - **Gold Layer (ACID Delta Lake & Exports):** Materializes analytical tables into DuckDB `gold.*`, external SQL staging, ACID versioned Delta Lake tables (`Data/delta_lake/gold/`) with time-travel inspection, and streaming CSV exports (`Data/gold/`).
-- **Incremental Batch Processing & Lineage (`--batch --all`):** SHA-256 checksum watermarking in `bronze._ingestion_manifest` skips unchanged files automatically while logging every run in `gold._pipeline_runs`.
+  - **Gold Layer (Schema-Contract Gate, ACID Delta Lake & Exports):** Validates config-driven schema contracts (`required_columns`, `non_null_columns`, `min_rows`) before overwriting Gold, then materializes analytical tables into DuckDB `gold.*`, external SQL staging, ACID versioned Delta Lake tables (`Data/delta_lake/gold/`) with time-travel inspection, and streaming CSV/Parquet exports (`Data/gold/`).
+- **Incremental Batch Processing, Manifests & Lineage (`--batch --all`):** SHA-256 checksum watermarking in `bronze._ingestion_manifest` skips unchanged files automatically, while every run logs `run_id`, `status`, `source_file`, `source_sha256`, `schema_hash`, `delta_version`, `idempotency_key`, and per-sink `sink_statuses` to both `gold._pipeline_runs` and `Data/manifests/*.json`.
+- **Per-Dataset Run Locking:** Non-blocking advisory file locks (`Data/.locks/<table_name>.lock`) prevent concurrent local workers from overwriting the same dataset mid-run.
 - **Dual-LLM Local AI Strategy (via Ollama):**
   - **Gemma / Llama:** Deterministic SQL transformations with `TRY_CAST` guardrails and compiler-trace self-healing retries at the Silver gate.
   - **DeepSeek-R1:** Chain-of-thought RAG exploration across all Medallion schemas (`gold`, `silver`, `bronze`) via `src/agent_rag.py`.
@@ -43,7 +45,7 @@ You can view the full video walkthroughs for this data engine project here:
            │
            ▼
 ┌─────────────────────────────────────────────────────────────────┐
-│              MODULAR MEDALLION ORCHESTRATOR                     │
+│    MODULAR MEDALLION ORCHESTRATOR (Rich + Questionary + Humanize) │
 │        src/pipeline.py (Interactive CLI & --batch/--all)        │
 └────────┬────────────────────────────────────────────────────────┘
          │  Apache Arrow Zero-Copy Buffers (Zero Pandas)
@@ -61,8 +63,8 @@ You can view the full video walkthroughs for this data engine project here:
                                    ▼                    ├──────────────────┐
                            ┌───────────────┐            ▼                  ▼
                            │ Local AI Gate │    ┌───────────────┐  ┌───────────────┐
-                           │ (Safety Shield│    │ Delta Lake    │  │ Gold CSV      │
-                           │ + Self-Heal)  │    │ (ACID + Time  │  │ (DuckDB COPY) │
+                           │ (Safety Shield│    │ Delta Lake    │  │ Gold CSV &    │
+                           │ + Self-Heal)  │    │ (ACID + Time  │  │ Parquet (COPY)│
                            └───────────────┘    │  Travel)      │  └───────────────┘
                                                 └───────────────┘
                                                         │
@@ -77,28 +79,31 @@ You can view the full video walkthroughs for this data engine project here:
 
 ```text
 Data Factory/
+├── .env.example                   # Tracked credential template (MYSQL_*, POSTGRES_*, MSSQL_*)
 ├── config/
-│   └── pipeline.yaml              # Declarative paths, local_db URI, AI limits, dataset rules
+│   └── pipeline.yaml              # Declarative paths, local_db URI template, AI limits, contracts & rules
 ├── src/
 │   ├── core/
 │   │   ├── config.py              # YAML loader with path resolution & safe defaults
-│   │   └── database.py            # DuckDB zero-copy + bounded-batch SQL staging sync
+│   │   ├── database.py            # DuckDB zero-copy + bounded RecordBatchReader SQL staging sync
+│   │   ├── locking.py             # Per-dataset advisory file locking (fcntl.flock)
+│   │   └── ui.py                  # Shared macOS-dark Rich theme, gate panels & Arrow table renderer
 │   ├── ingestion/
 │   │   ├── readers.py             # DuckDB C++ & openpyxl readers, identifier sanitizer, rejects
 │   │   └── openedge.py            # Progress OpenEdge PASOE REST connector
 │   ├── quality/
-│   │   └── assertions.py          # Arrow bitmap profiling, SQL DLQ quarantine, YAML imputation
+│   │   └── assertions.py          # In-memory & out-of-core DuckDB DQ, DLQ, imputation & Gold contracts
 │   ├── transformations/
 │   │   ├── safety.py              # SQL Safety Shield (comment/multi-stmt/Bronze guard)
 │   │   ├── self_healing.py        # Ollama compiler-trace retry loop
-│   │   └── ai_gate.py             # Interactive LLM SQL transformation gate
+│   │   └── ai_gate.py             # Interactive LLM SQL transformation gate & Direct DuckDB SQL Shell
 │   ├── storage/
 │   │   └── delta_lake.py          # ACID Delta Lake writer & time-travel explorer
-│   ├── pipeline.py                # Master Orchestrator CLI (--batch, --all, --inspect-delta)
+│   ├── pipeline.py                # Master Orchestrator CLI (--batch, --all, --duckdb-only, --inspect-delta)
 │   ├── agent_rag.py               # Medallion-aware DuckDB RAG assistant
 │   └── reset.py                   # Safe Silver & Gold reset utility (preserves Bronze)
 └── tests/
-    └── test_engine.py             # Automated unittest verification suite (make test)
+    └── test_engine.py             # Automated unittest verification suite (make test — 30 tests)
 ```
 
 ---
@@ -133,7 +138,7 @@ python -u src/pipeline.py --batch --all                            # Incremental
 python -u src/pipeline.py --batch --all --force                    # Force re-processing ignoring SHA-256 manifest
 python -u src/pipeline.py --duckdb-only                            # Run on embedded DuckDB only (no external SQL sync)
 python -u src/pipeline.py --inspect-delta                          # Open Delta Lake snapshot time-travel explorer
-python src/reset.py --layer gold                                   # Reset only Gold (or silver / all)
+python -u src/reset.py --layer gold                                   # Reset only Gold (or silver / all)
 ```
 
 ### Interactive Silver Modes & Direct DuckDB SQL Shell
@@ -157,9 +162,10 @@ At the Silver gate (or via Master Menu option `[4] Direct DuckDB SQL Console`), 
    python3 -m venv venv
    source venv/bin/activate
    ```
-2. **Install dependencies:**
+2. **Install dependencies & configure local credentials:**
    ```bash
    pip install -r requirements.txt
+   cp .env.example .env       # Fill in local passwords (never committed; .env is gitignored)
    ```
 3. **Start optional services:**
    ```bash
@@ -206,7 +212,7 @@ python -u src/pipeline.py
 
 ### 2. Why CLI-First Over a Custom Web GUI
 - **The Problem:** Building and maintaining a custom web GUI introduces frontend build chains, backend server state, CORS/auth boilerplate, and slower iteration cycles for something meant to run at terminal speed.
-- **The Solution:** Keep the engine 100% CLI-driven (`make run`, `make batch`, `make test`, `make reset`) with Rich terminal formatting and bounded previews (`tabulate` over 15-row Arrow slices). When visual table exploration is helpful, practitioners already have native DuckDB UI (`duckdb -ui data_engine.duckdb`), IDE database explorers (DBeaver, pgAdmin, MySQL Workbench), or downstream BI tools connected directly to Gold artifacts.
+- **The Solution:** Keep the engine 100% CLI-driven (`make run`, `make batch`, `make test`, `make reset`) with `Rich` panels/tables, `Questionary` menus, `Humanize` telemetry, and bounded previews (`tabulate` over 15-row Arrow slices). When visual table exploration is helpful, practitioners already have native DuckDB UI (`duckdb -ui data_engine.duckdb`), IDE database explorers (DBeaver, pgAdmin, MySQL Workbench), or downstream BI tools connected directly to Gold artifacts.
 - **The Why:** Maximum execution speed, zero UI maintenance overhead, and clean decoupling between the data engine and downstream consumers.
 
 ### 3. Why Fail-Fast Resolution, Reject Capture & Hardened SQL Guardrails
@@ -222,11 +228,14 @@ python -u src/pipeline.py
 - **The Solution:** `--batch --all` hashes raw files (`SHA-256`), skips unchanged files whose `gold.*` target already exists, logs every execution to `gold._pipeline_runs`, and commits Gold tables to **Delta Lake** (`Data/delta_lake/gold/`) with snapshot time-travel.
 - **The Why:** Gives local workflows the reliability guarantees of Databricks Auto Loader + Delta Lake at zero cloud cost.
 
-### 5. Configuration-Driven, Multi-Dialect Connections & Fault-Tolerant Degradation
-- **Configuration Matrix (`config/pipeline.yaml`):**
-  - **External SQL Staging (`targets.local_db.connection_uri`, with backward-compatible fallback to `targets.local_postgres.connection_uri`):** Supports PostgreSQL (`psycopg2-binary`), MySQL (`mysql-connector-python`), and Microsoft SQL Server (`pymssql` or `pyodbc`). Startup probes verify schema `CREATE` privileges and emit clear remediation SQL if restricted.
+### 5. Configuration-Driven, Secrets Separation & Multi-Dialect Connections
+- **Secrets Separation (`.env` vs `.env.example` vs `config/pipeline.yaml`):**
+  - **`.env` (gitignored):** Holds live local credentials (`MYSQL_*`, `POSTGRES_*`, `MSSQL_*`). Never committed.
+  - **`.env.example` (tracked):** Documents required environment variables using `change_me` placeholders.
+  - **`config/pipeline.yaml` (tracked):** Reserved strictly for non-secret topology, paths, contracts, dataset rules, and placeholder URI templates (`change_me`).
+  - **External SQL Staging (`targets.local_db.connection_uri`, with fallback to `targets.local_postgres.connection_uri`):** Supports PostgreSQL (`psycopg2-binary`), MySQL (`mysql-connector-python`), and Microsoft SQL Server (`pymssql` or optional `pyodbc`). Startup probes verify schema `CREATE` privileges and emit clear remediation SQL if restricted.
   - **OpenEdge Endpoint (`sources.openedge.base_url`):** Configurable REST endpoint for live PASOE streams.
-  - **Pipeline Rules:** Paths (`raw`, `quarantine`, `gold`, `delta`), `duckdb_path`, `auto_sniff_sample_size`, `ai_gate` retries/timeouts, and per-dataset `primary_key`, `deduplicate`, `drop_empty`, and `imputation` rules live in YAML, not hardcoded in Python.
+  - **Pipeline Rules:** Paths (`raw`, `quarantine`, `gold`, `delta`, `manifests`), `duckdb_path`, `auto_sniff_sample_size`, `ai_gate` retries/timeouts, and per-dataset `primary_key`, `deduplicate`, `drop_empty`, `imputation`, and `contract` rules live in YAML, not hardcoded in Python.
 - **Graceful Degradation (Embedded DuckDB Mode):** If no external database or Ollama service is reachable (ideal for students and local edge runs), the engine operates 100% natively on embedded DuckDB (`data_engine.duckdb`) with structured logging in `pipeline_execution.log`.
 
 ### 6. Backend Compatibility & Permissions Matrix
@@ -240,3 +249,14 @@ python -u src/pipeline.py
 | **SQL Server (`mssql`)** | Dialect-handled | `[bronze]`, `[silver]`, `[gold]` | `pymssql` (or `pyodbc`) | Routing implemented; not yet live-verified in CI/staging |
 
 > **One-time PostgreSQL privilege repair:** If a non-superuser role still reports missing `CREATE` privileges on `silver` or `gold` at startup, run `ALTER SCHEMA silver OWNER TO <engine_user>; ALTER SCHEMA gold OWNER TO <engine_user>;` as a Postgres superuser, or run with `--duckdb-only`.
+
+### 7. Why Schema Contracts, Persistent Run Manifests & Per-Dataset Locking
+- **The Problem:**
+  1. Bronze DQ cleans bad *rows*, but an upstream column rename or an accidental Silver SQL edit could still drop a required column or introduce nulls into a primary key right before Gold overwrite.
+  2. Multi-sink writes (DuckDB + external SQL + Delta Lake + CSV/Parquet) could silently diverge if one sink failed, without a single run-level audit record tying a Gold snapshot back to its input file and schema.
+  3. Two local processes targeting the same dataset could race and overwrite Gold/Delta artifacts mid-flight.
+- **The Solution:**
+  - **Pre-Gold Schema-Contract Gate (`validate_gold_contract()` / `validate_gold_contract_duckdb()` in `src/quality/assertions.py`):** Evaluates config-driven `datasets.<name>.contract` rules (`required_columns`, `non_null_columns`, `min_rows`) and computes a deterministic 16-char `schema_hash` before any Gold write (in-memory Arrow or out-of-core DuckDB SQL). On failure, Gold is left untouched and the run is recorded as `CONTRACT_FAILED`.
+  - **Persistent Run Manifests & Lineage (`_record_pipeline_run()` in `src/pipeline.py`):** Writes both `gold._pipeline_runs` and `Data/manifests/<table_name>_<run_id>.json` with `run_id`, `status`, `source_file`, `source_sha256`, `schema_hash`, `delta_version`, `idempotency_key`, and per-sink `sink_statuses`.
+  - **Per-Dataset Advisory Lock (`acquire_dataset_lock()` in `src/core/locking.py`):** Uses stdlib `fcntl.flock` (`LOCK_EX | LOCK_NB`) per dataset to fail fast on same-machine concurrent runs for the same table.
+- **The Why:** Delivers reliable, auditable, fail-safe ETL for a data practitioner on a single machine with zero new dependencies—while intentionally keeping distributed multi-user locking and external OLAP serving (e.g., ClickHouse) out of scope until multi-node scale is needed.

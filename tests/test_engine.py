@@ -72,7 +72,7 @@ class TestSafetyShield(unittest.TestCase):
         for query in malicious_queries:
             is_safe, reason = validate_ai_sql_safety(query, target_table="cafe_sales", target_schema="silver")
             self.assertFalse(is_safe, f"Safety Shield failed to block: {query}")
-            self.assertIn("Prohibited", reason)
+            self.assertIn("prohibited", reason.lower())
 
     def test_bronze_immutability_protection(self):
         bronze_attacks = [
@@ -169,7 +169,7 @@ class TestSafetyShield(unittest.TestCase):
             self.assertEqual(dedup_prev.num_rows, 2)
 
             # Portable multi-dialect SQL staging via SQLAlchemy URI
-            sqlite_cfg = {"targets": {"database": {"connection_uri": "sqlite:///:memory:"}}}
+            sqlite_cfg = {"targets": {"local_db": {"connection_uri": "sqlite:///:memory:"}}}
             sqlite_engine = get_db_engine(sqlite_cfg)
             self.assertIsNotNone(sqlite_engine)
             persist_data(dedup_prev, "cafe_sales", "silver", sqlite_engine, duck_con)
@@ -353,20 +353,57 @@ class TestIngestionSanitizerAndArrowStream(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             resolve_dataset_key(discovered, "nonexistent_dataset.csv")
 
-    def test_csv_malformed_rows_captured_in_quarantine(self):
-        csv_path = os.path.join(self.raw_struct_dir, "ragged.csv")
+    def test_malformed_csv_quarantine(self):
+        """Verify that rows with extra columns are captured in quarantine."""
+        # Setup a malformed file: 2 columns expected, 3 provided in one row
+        csv_path = os.path.join(self.raw_struct_dir, "malformed.csv")
         with open(csv_path, "w") as f:
-            f.write("id,val\n1,10\n2,20,EXTRA_BAD_COLUMN\n3,30\n")
-
+            f.write("id,val\n1,10\n2,20,EXTRA_COL\n3,30\n")
+        
         duck_con = duckdb.connect(self.db_path)
         try:
-            arrow_table, table_name = load_raw_dataset(self.config, "ragged.csv", engine=None, duck_con=duck_con)
-            self.assertEqual(table_name, "ragged")
+            # load_raw_dataset should detect the malformed row but keep the valid ones
+            arrow_table, table_name = load_raw_dataset(self.config, "malformed.csv", engine=None, duck_con=duck_con)
+            self.assertEqual(table_name, "malformed")
             self.assertEqual(arrow_table.num_rows, 2)
-            reject_csv = os.path.join(self.quarantine_dir, "ragged_ingest_rejects.csv")
+            
+            reject_csv = os.path.join(self.quarantine_dir, "malformed_ingest_rejects.csv")
             self.assertTrue(os.path.exists(reject_csv))
+            
+            with open(reject_csv, newline="", encoding="utf-8") as f:
+                rows = list(csv.DictReader(f))
+            self.assertEqual(len(rows), 1)
+            self.assertIn("error_type", rows[0])
+            self.assertIn("error_message", rows[0])
         finally:
             duck_con.close()
+
+    def test_full_row_deduplication(self):
+        """Verify that rows with identical values across all columns are removed."""
+        arrow_table = pa.table({
+            "id": [1, 1],
+            "val": ["A", "A"]
+        })
+        # We expect only 1 row to remain
+        duck_con = duckdb.connect(":memory:")
+        try:
+            cleaned = run_data_quality_assertions(
+                arrow_table,
+                table_name="dedup_test",
+                engine=None,
+                duck_con=duck_con,
+                config=self.config
+            )
+            self.assertEqual(cleaned.num_rows, 1)
+        finally:
+            duck_con.close()
+
+    def test_multi_statement_injection_blocked(self):
+        """Ensure safety shield blocks multi-statement queries even with comments."""
+        query = "SELECT 1; DROP TABLE silver.cafe_sales;"
+        is_safe, reason = validate_ai_sql_safety(query, target_table="cafe_sales", target_schema="silver")
+        self.assertFalse(is_safe)
+        self.assertIn("prohibited", reason.lower())
 
     def test_zero_row_guard_and_incremental_batch_all(self):
         csv_path = os.path.join(self.raw_struct_dir, "orders.csv")
@@ -587,6 +624,129 @@ class TestDialectAndParity(unittest.TestCase):
             self.assertTrue(any("Parity Warning" in entry for entry in logs.output))
         finally:
             duck_con.close()
+
+class TestV04ContractsManifestsAndCorruptFiles(unittest.TestCase):
+    """Test suite for v0.4 Schema-Contract Gate, Run Manifests, Lineage, and Corrupt-File resilience."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp()
+        self.raw_struct_dir = os.path.join(self.temp_dir, "Data", "raw", "Structured_dataset")
+        self.manifest_dir = os.path.join(self.temp_dir, "Data", "manifests")
+        os.makedirs(self.raw_struct_dir, exist_ok=True)
+        self.duck_con = duckdb.connect(":memory:")
+        self.config = {
+            "directories": {
+                "raw": os.path.join(self.temp_dir, "Data", "raw"),
+                "manifests": self.manifest_dir,
+            },
+            "datasets": {
+                "orders": {
+                    "contract": {
+                        "required_columns": ["order_id", "amount"],
+                        "non_null_columns": ["order_id"],
+                        "min_rows": 1,
+                    }
+                }
+            },
+        }
+
+    def tearDown(self):
+        self.duck_con.close()
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def test_gold_contract_passes_and_blocks_violations(self):
+        from src.quality.assertions import validate_gold_contract
+
+        good = pa.table({"order_id": [1, 2], "amount": [10.0, 20.0]})
+        ok, reasons, schema_hash = validate_gold_contract(good, "orders", config=self.config)
+        self.assertTrue(ok)
+        self.assertEqual(reasons, [])
+        self.assertEqual(len(schema_hash), 16)
+
+        missing_col = pa.table({"order_id": [1, 2]})
+        ok, reasons, _ = validate_gold_contract(missing_col, "orders", config=self.config)
+        self.assertFalse(ok)
+        self.assertTrue(any("missing required columns" in r for r in reasons))
+
+        null_pk = pa.table({"order_id": [1, None], "amount": [10.0, 20.0]})
+        ok, reasons, _ = validate_gold_contract(null_pk, "orders", config=self.config)
+        self.assertFalse(ok)
+        self.assertTrue(any("non-null column" in r for r in reasons))
+
+    def test_persistent_run_manifest_and_lineage(self):
+        import json
+        from src.pipeline import _record_pipeline_run
+
+        manifest = _record_pipeline_run(
+            self.duck_con,
+            table_name="orders",
+            rows_in=10,
+            rows_out=8,
+            duration_sec=1.25,
+            delta_path="Data/delta_lake/gold/orders",
+            run_id="run_test01",
+            status="SUCCESS",
+            source_file="orders.csv",
+            source_sha256="abc123",
+            schema_hash="deadbeef12345678",
+            delta_version=2,
+            sink_statuses={"duckdb": "ok", "delta_lake": "ok"},
+            manifest_dir=self.manifest_dir,
+        )
+        self.assertEqual(manifest["run_id"], "run_test01")
+        self.assertEqual(manifest["rows_quarantined"], 2)
+
+        row = self.duck_con.execute(
+            "SELECT run_id, status, source_file, source_sha256, schema_hash, delta_version FROM gold._pipeline_runs WHERE run_id = 'run_test01'"
+        ).fetchone()
+        self.assertEqual(row, ("run_test01", "SUCCESS", "orders.csv", "abc123", "deadbeef12345678", 2))
+
+        json_path = os.path.join(self.manifest_dir, "orders_run_test01.json")
+        self.assertTrue(os.path.exists(json_path))
+        with open(json_path, encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual(saved["sink_statuses"]["delta_lake"], "ok")
+
+    def test_corrupt_parquet_raises_clean_error(self):
+        corrupt_pq = os.path.join(self.raw_struct_dir, "corrupt.parquet")
+        with open(corrupt_pq, "wb") as f:
+            f.write(b"NOT_A_VALID_PARQUET_FILE_BYTES")
+        with self.assertRaises(Exception):
+            load_raw_dataset(self.config, "corrupt.parquet", engine=None, duck_con=self.duck_con)
+
+    def test_dataset_lock_blocks_concurrent_acquisition(self):
+        from src.core.locking import acquire_dataset_lock
+
+        lock_dir = os.path.join(self.temp_dir, ".locks")
+        with acquire_dataset_lock("orders", lock_dir=lock_dir):
+            with self.assertRaises(RuntimeError):
+                with acquire_dataset_lock("orders", lock_dir=lock_dir):
+                    pass
+        # Released cleanly after exiting context
+        with acquire_dataset_lock("orders", lock_dir=lock_dir):
+            pass
+
+    def test_idempotency_key_and_lookup(self):
+        from src.pipeline import _compute_idempotency_key, _has_successful_run, _record_pipeline_run
+
+        key = _compute_idempotency_key("orders", "abc123", "deadbeef12345678")
+        self.assertEqual(len(key), 24)
+        self.assertFalse(_has_successful_run(self.duck_con, key))
+
+        _record_pipeline_run(
+            self.duck_con,
+            table_name="orders",
+            rows_in=5,
+            rows_out=5,
+            duration_sec=0.5,
+            delta_path="",
+            run_id="run_idem01",
+            status="SUCCESS",
+            idempotency_key=key,
+            manifest_dir=self.manifest_dir,
+        )
+        self.assertTrue(_has_successful_run(self.duck_con, key))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

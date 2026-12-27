@@ -18,10 +18,11 @@ def persist_delta_lake(data, table_name: str, layer: str = "gold", base_dir: str
 
         dt = DeltaTable(target_path)
         current_version = dt.version()
-        record_count = data.num_rows if hasattr(data, "num_rows") else (len(data) if hasattr(data, "__len__") else 0)
+        record_count = data.num_rows if hasattr(data, "num_rows") else (len(data) if hasattr(data, "__len__") else None)
 
         print(f"✔ [Delta Lake] Materialized ACID table -> {target_path} (Snapshot Version: {current_version})")
-        logging.info(f"[Delta Lake] Persisted {record_count:,} records into {target_path} (Version: {current_version})")
+        count_label = f"{record_count:,}" if record_count is not None else "streamed"
+        logging.info(f"[Delta Lake] Persisted {count_label} records into {target_path} (Version: {current_version})")
         return target_path
 
     except Exception as e:

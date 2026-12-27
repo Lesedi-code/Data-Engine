@@ -137,7 +137,7 @@ def get_db_engine(config: dict):
                     except Exception:
                         pass
 
-                # Existing check (around line 134 in your screenshot)
+                # Verify schema CREATE privileges and emit one actionable notice if missing
                 missing_privs = []
                 for schema in ["bronze", "silver", "gold"]:
                     can_create = conn.execute(
@@ -236,15 +236,41 @@ def persist_data(data, table_name: str, schema_name: str, engine, duck_con, if_e
             logging.warning(f"[SQL Sync Warning] {err_msg}")
 
 
-def sync_duckdb_to_postgres(duck_con, engine, table_name: str, schema_name: str = "silver"):
-    """Reads current state from DuckDB via Arrow zero-copy and streams batches to external SQL staging."""
+def sync_duckdb_to_postgres(duck_con, engine, table_name: str, schema_name: str = "silver", batch_size: int = 10000):
+    """Streams current state from DuckDB via Arrow RecordBatchReader in bounded batches (zero full-table RAM)."""
     if not engine:
         return
     try:
-        arrow_table = duck_con.execute(f"SELECT * FROM {schema_name}.{table_name}").to_arrow_table()
-        _write_arrow_to_sql(arrow_table, table_name, schema_name, engine, if_exists="replace")
+        reader = duck_con.execute(f"SELECT * FROM {schema_name}.{table_name}").fetch_record_batch(batch_size)
+        dialect = engine.dialect.name
+        supports_schemas = dialect in ("postgresql", "mssql")
+        target_schema = schema_name if supports_schemas else None
+        target_table = table_name if supports_schemas else f"{schema_name}_{table_name}"
+
+        metadata = MetaData(schema=target_schema)
+        columns = [
+            Column(field.name, _arrow_type_to_sqlalchemy(field.type), nullable=True)
+            for field in reader.schema
+        ]
+        sa_table = Table(target_table, metadata, *columns)
+
+        total_rows = 0
+        with engine.begin() as conn:
+            if dialect == "postgresql":
+                conn.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{schema_name}"'))
+                conn.execute(text(f'DROP TABLE IF EXISTS "{schema_name}"."{target_table}" CASCADE'))
+                sa_table.create(conn)
+            else:
+                sa_table.drop(conn, checkfirst=True)
+                sa_table.create(conn)
+
+            for batch in reader:
+                if batch.num_rows > 0:
+                    conn.execute(sa_table.insert(), batch.to_pylist())
+                    total_rows += batch.num_rows
+
         print(
-            f"✔ [SQL Staging Sync] Updated {schema_name}.{table_name} with {arrow_table.num_rows:,} records.",
+            f"✔ [SQL Staging Sync] Streamed {schema_name}.{table_name} with {total_rows:,} records.",
             flush=True,
         )
     except Exception as e:

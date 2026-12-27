@@ -1,14 +1,12 @@
 import re
 import requests
 import pyarrow as pa
-from rich.console import Console
 from tabulate import tabulate
+from src.core.ui import console
 
 from src.core.database import sync_duckdb_to_postgres
 from src.transformations.safety import _strip_sql_comments, validate_ai_sql_safety
 from src.transformations.self_healing import _is_read_query, execute_sql_with_self_healing
-
-console = Console()
 
 _DIRTY_TOKENS_UPPER = ("''", "'ERROR'", "'UNKNOWN'", "'N/A'", "'NA'", "'NONE'", "'NULL'")
 
@@ -264,14 +262,20 @@ def get_available_ollama_models() -> list:
 
 def check_ollama_service() -> list:
     """Verifies whether the local Ollama LLM service daemon is active."""
-    console.print("[dim]🔍 [Ollama] Checking local AI service availability...[/dim]")
+    console.print("[muted][Ollama] Checking local AI service availability...[/muted]", highlight=False)
     models = get_available_ollama_models()
     if models:
-        console.print(f"[bold green]✔ [Ollama] Local AI Service Active.[/bold green] Found {len(models)} model(s): {', '.join(models)}")
+        model_list = ", ".join(models)
+        console.print(
+            f"[success]✔ [Ollama] Local AI Service Active.[/success] Found {len(models)} model(s): {model_list}",
+            highlight=False,
+        )
     else:
-        console.print("[bold yellow]⚠️ [Ollama] Warning: Service is not active. AI transformation gates will be disabled.[/bold yellow]")
+        console.print(
+            "[warning]⚠ [Ollama] Warning: Service is not active. AI transformation gates will be disabled.[/warning]",
+            highlight=False,
+        )
     return models
-
 
 def select_llm_model(available_models: list) -> str:
     """Interactive prompt for user to choose Ollama LLM, Direct DuckDB SQL Shell, or Skip."""
@@ -379,6 +383,9 @@ def ask_model_with_sql(
             )
         except Exception as e:
             ai_message = f"[ERROR] Could not reach local Ollama server: {e}"
+
+        # Strip leaked model control/channel tokens (e.g. Gemma '<channel|>' artifacts)
+        ai_message = re.split(r"<\|?channel\|?>", ai_message, maxsplit=1)[0].strip()
 
         print(f"\n--- AI Response ({model}) ---\n{ai_message}\n----------------------")
         messages.append({"role": "assistant", "content": ai_message})

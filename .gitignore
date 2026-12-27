@@ -19,3 +19,10 @@ __pycache__/
 
 # Exclude raw test data from GitHub
 Data/.DS_Store
+
+# Secrets & local runtime state
+.env
+.env.*
+!.env.example
+Data/.locks/
+Data/manifests/

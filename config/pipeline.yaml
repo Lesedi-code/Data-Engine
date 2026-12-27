@@ -4,8 +4,8 @@ targets:
   # - MySQL:      mysql+mysqlconnector://<user>:<pass>@<host>:3306/<db>
   # - SQL Server: mssql+pymssql://<user>:<pass>@<host>:1433/<db>
   local_db:
-  #  connection_uri: "postgresql://engine_user:change_me@postgres_db:5432/staging_db"
-     connection_uri : mysql+mysqlconnector://root:@127.0.0.1:3306/staging_db
+      connection_uri: "postgresql://engine_user:change_me@postgres_db:5432/staging_db"
+  #   connection_uri : mysql+mysqlconnector://root:@127.0.0.1:3306/staging_db
 sources:
   openedge:
     base_url: "http://localhost:8080/api/v1/records"
@@ -17,6 +17,7 @@ directories:
   gold_exports: "Data/gold_exports"
   quarantine: "Data/quarantine"
   delta: "Data/delta_lake"
+  manifests: "Data/manifests"
 
 engine:
   zero_copy_arrow: true
@@ -37,12 +38,20 @@ datasets:
     imputation:
       payment_method: "Unknown"
       location: "Main Branch"
+    contract:
+      required_columns: ["transaction_id", "payment_method", "location"]
+      non_null_columns: ["transaction_id"]
+      min_rows: 1
 
   products:
     file_name: "products.csv"
     format: "CSV"
     primary_key: "id"
     group_by: "category_id"
+    contract:
+      required_columns: ["id", "category_id"]
+      non_null_columns: ["id"]
+      min_rows: 1
 
 ingestion:
   chunk_size_mb: 50
